@@ -1,0 +1,3104 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+ENGINE="$WORKSPACE_ROOT/bin/custodio-engine"
+MENU_HELPER="$WORKSPACE_ROOT/bin/custodio-menu"
+OPENCLAW_ROOT="${OPENCLAW_ROOT:-/home/node/.openclaw}"
+EMERGENCY_ROOT="${EMERGENCY_ROOT:-$WORKSPACE_ROOT/emergency}"
+STATE_ROOT="$EMERGENCY_ROOT/state"
+CONFIG_FILE="$STATE_ROOT/config.env"
+SCOPES_DIR="$STATE_ROOT/scopes"
+CATALOG_DIR="$STATE_ROOT/catalog"
+REMOTE_STATE_DIR="$STATE_ROOT/remote"
+REMOTE_GITHUB_DIR="$REMOTE_STATE_DIR/github"
+REMOTE_DRIVE_DIR="$REMOTE_STATE_DIR/drive"
+TMP_DIR="$EMERGENCY_ROOT/tmp"
+LOCAL_ROOT="$EMERGENCY_ROOT/local"
+GITHUB_MIRROR="$EMERGENCY_ROOT/github-mirror"
+RCLONE_BIN="${CUSTODIO_RCLONE_BIN:-$WORKSPACE_ROOT/vendor/rclone/current/rclone}"
+DISCOVERY_WINDOW_DAYS="${CUSTODIO_DISCOVERY_WINDOW_DAYS:-10}"
+GITHUB_BRANCH_DEFAULT="${CUSTODIO_GITHUB_BRANCH:-main}"
+
+mkdir -p "$STATE_ROOT" "$SCOPES_DIR" "$CATALOG_DIR" "$REMOTE_GITHUB_DIR" "$REMOTE_DRIVE_DIR" "$TMP_DIR"
+
+now_iso() {
+  date -u +"%Y-%m-%dT%H:%M:%SZ"
+}
+
+now_snapshot_id() {
+  date -u +"%Y%m%dT%H%M%SZ"
+}
+
+log() {
+  printf '[custodio-wizard] %s\n' "$*"
+}
+
+die() {
+  printf '[custodio-wizard] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+press_enter() {
+  printf '\nPresiona Enter para continuar...'
+  read -r _
+}
+
+clear_screen() {
+  printf '\n'
+}
+
+color_enabled() {
+  case "${CUSTODIO_COLOR:-auto}" in
+    never|0|false) return 1 ;;
+    always|1|true) return 0 ;;
+  esac
+  [ -n "${NO_COLOR:-}" ] && return 1
+  [ -t 1 ] && return 0
+  [ -t 2 ] && return 0
+  [ -n "${FORCE_COLOR:-}" ] && return 0
+  [ -n "${CLICOLOR_FORCE:-}" ] && return 0
+  [ -n "${COLORTERM:-}" ] && return 0
+  [ -n "${WT_SESSION:-}" ] && return 0
+  [ -n "${TERM_PROGRAM:-}" ] && return 0
+  case "${TERM:-}" in
+    xterm*|screen*|tmux*|rxvt*|linux|ansi|cygwin) return 0 ;;
+  esac
+  return 1
+}
+
+color_text() {
+  local code="$1"
+  shift
+  if color_enabled; then
+    printf '\033[%sm%s\033[0m' "$code" "$*"
+  else
+    printf '%s' "$*"
+  fi
+}
+
+strip_ansi() {
+  sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g'
+}
+
+terminal_width() {
+  local cols="${COLUMNS:-}"
+  if [ -n "$cols" ] && [ "$cols" -gt 0 ] 2>/dev/null; then
+    printf '%s\n' "$cols"
+    return
+  fi
+  cols="$(tput cols 2>/dev/null || true)"
+  if [ -n "$cols" ] && [ "$cols" -gt 0 ] 2>/dev/null; then
+    printf '%s\n' "$cols"
+  else
+    printf '100\n'
+  fi
+}
+
+join_by() {
+  local delimiter="$1"
+  shift || true
+  local first="yes"
+  local item
+  for item in "$@"; do
+    [ -n "$item" ] || continue
+    if [ "$first" = "yes" ]; then
+      printf '%s' "$item"
+      first="no"
+    else
+      printf '%s%s' "$delimiter" "$item"
+    fi
+  done
+}
+
+status_color_code() {
+  case "$1" in
+    ok|configurado_y_validado|complete|completo) printf '32;1' ;;
+    pending|partial|configurado_no_validado|parcial) printf '33;1' ;;
+    missing|configurado_con_error|no_configurado|error|corrupt) printf '31;1' ;;
+    *) printf '0' ;;
+  esac
+}
+
+color_status_text() {
+  local raw="$1"
+  printf '%s' "$(color_text "$(status_color_code "$raw")" "$raw")"
+}
+
+pretty_integration_status() {
+  case "$1" in
+    configurado_y_validado) printf '%s' "$(color_text '32;1' 'configurado y validado')" ;;
+    configurado_no_validado) printf '%s' "$(color_text '33;1' 'configurado pero no validado')" ;;
+    configurado_con_error) printf '%s' "$(color_text '31;1' 'configurado con error')" ;;
+    no_configurado) printf '%s' "$(color_text '31;1' 'no configurado')" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+pretty_scope_mode() {
+  case "$1" in
+    live) printf '%s' "$(color_text '32;1' 'ACTUAL VIVO')" ;;
+    test) printf '%s' "$(color_text '33;1' 'VERSION EN PRUEBA')" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+origin_badge() {
+  case "$1" in
+    L) printf '%s' "$(color_text '34;1' '[L]')" ;;
+    G) printf '%s' "$(color_text '35;1' '[G]')" ;;
+    D) printf '%s' "$(color_text '95;1' '[D]')" ;;
+    *) printf '[%s]' "$1" ;;
+  esac
+}
+
+status_badge() {
+  local raw="$1"
+  case "$raw" in
+    completo|restaurable|configurado_y_validado|ok)
+      printf '%s' "$(color_text '32;1' "[$raw]")"
+      ;;
+    parcial|pending|configurado_no_validado)
+      printf '%s' "$(color_text '33;1' "[$raw]")"
+      ;;
+    faltante|missing|configurado_con_error|no_configurado|error|corrupt)
+      printf '%s' "$(color_text '31;1' "[$raw]")"
+      ;;
+    *)
+      printf '[%s]' "$raw"
+      ;;
+  esac
+}
+
+label_text() {
+  printf '%s' "$(color_text '36' "$1")"
+}
+
+subtle_text() {
+  printf '%s' "$(color_text '2' "$1")"
+}
+
+print_kv() {
+  local label="$1"
+  local value="$2"
+  printf '%s: %s\n' "$(label_text "$label")" "$value"
+}
+
+snapshot_origin_components_for_current_record() {
+  local ns_parts=() s_parts=()
+
+  [ "${RECORD_LOCAL_NONSENSITIVE_STATUS:-missing}" = "ok" ] && ns_parts+=("$(origin_badge L)")
+  [ "${RECORD_GITHUB_NONSENSITIVE_STATUS:-missing}" = "ok" ] && ns_parts+=("$(origin_badge G)")
+  [ "${RECORD_LOCAL_SENSITIVE_STATUS:-missing}" = "ok" ] && s_parts+=("$(origin_badge L)")
+  [ "${RECORD_DRIVE_SENSITIVE_STATUS:-missing}" = "ok" ] && s_parts+=("$(origin_badge D)")
+
+  SNAPSHOT_ORIGIN_NONSENSITIVE="$(join_by ' ' "${ns_parts[@]}")"
+  SNAPSHOT_ORIGIN_SENSITIVE="$(join_by ' ' "${s_parts[@]}")"
+  [ -n "$SNAPSHOT_ORIGIN_NONSENSITIVE" ] || SNAPSHOT_ORIGIN_NONSENSITIVE="ninguno"
+  [ -n "$SNAPSHOT_ORIGIN_SENSITIVE" ] || SNAPSHOT_ORIGIN_SENSITIVE="ninguno"
+}
+
+snapshot_completeness_for_current_record() {
+  if [ "$RECORD_SCOPE_ID" = "openclaw-global" ]; then
+    if [ "${RECORD_LOCAL_SENSITIVE_STATUS:-missing}" = "ok" ] || [ "${RECORD_DRIVE_SENSITIVE_STATUS:-missing}" = "ok" ]; then
+      printf 'restaurable'
+    else
+      printf 'faltante'
+    fi
+    return
+  fi
+
+  local has_ns="no" has_sensitive="no"
+  [ "${RECORD_LOCAL_NONSENSITIVE_STATUS:-missing}" = "ok" ] && has_ns="yes"
+  [ "${RECORD_GITHUB_NONSENSITIVE_STATUS:-missing}" = "ok" ] && has_ns="yes"
+  [ "${RECORD_LOCAL_SENSITIVE_STATUS:-missing}" = "ok" ] && has_sensitive="yes"
+  [ "${RECORD_DRIVE_SENSITIVE_STATUS:-missing}" = "ok" ] && has_sensitive="yes"
+
+  if [ "$has_ns" = "yes" ] && [ "$has_sensitive" = "yes" ]; then
+    printf 'completo'
+  elif [ "$has_ns" = "yes" ] || [ "$has_sensitive" = "yes" ]; then
+    printf 'parcial'
+  else
+    printf 'faltante'
+  fi
+}
+
+format_pending_uploads() {
+  local pending="$1"
+  local token key value out=()
+  [ -n "$pending" ] || {
+    printf 'sin pendientes'
+    return
+  }
+  for token in $pending; do
+    key="${token%%=*}"
+    value="${token#*=}"
+    case "$key" in
+      github) out+=("GitHub $(color_status_text "$value")") ;;
+      drive) out+=("Drive $(color_status_text "$value")") ;;
+      *) out+=("$key=$value") ;;
+    esac
+  done
+  join_by ', ' "${out[@]}"
+}
+
+print_snapshot_summary() {
+  local scope="$1"
+  local label="$2"
+  local snapshot_id="${3:-}"
+
+  if [ -z "$snapshot_id" ]; then
+    print_kv "$label" "$(subtle_text 'ninguno')"
+    return
+  fi
+
+  load_record "$scope" "$snapshot_id"
+  snapshot_origin_components_for_current_record
+  local completeness
+  completeness="$(snapshot_completeness_for_current_record)"
+
+  print_kv "$label" "$snapshot_id  $(status_badge "$completeness")"
+  if [ "$RECORD_SCOPE_ID" = "openclaw-global" ]; then
+    printf '  %s: %s\n' "$(subtle_text 'Origen sensible')" "$SNAPSHOT_ORIGIN_SENSITIVE"
+  else
+    printf '  %s: %s\n' "$(subtle_text 'Origen no sensible')" "$SNAPSHOT_ORIGIN_NONSENSITIVE"
+    printf '  %s: %s\n' "$(subtle_text 'Origen sensible')" "$SNAPSHOT_ORIGIN_SENSITIVE"
+  fi
+}
+
+header() {
+  local path="$1"
+  printf '\n%s\n' "$(color_text '37;1' "$path")"
+  printf '%s\n' "$(color_text '2' "$(printf '%.0s─' $(seq 1 ${#path}))")"
+}
+
+section() {
+  printf '\n%s\n' "$(color_text '34;1' "$1")"
+}
+
+menu_select() {
+  local title="$1"
+  shift
+  local options=("$@")
+  local selection
+
+  if [ -x "$MENU_HELPER" ]; then
+    selection="$("$MENU_HELPER" "$title" "${options[@]}")" || return 1
+  else
+    local idx=1
+    printf '%s\n\n' "$title" >&2
+    for option in "${options[@]}"; do
+      printf '%s. %s\n' "$idx" "$option" >&2
+      idx=$((idx + 1))
+    done
+    printf '\nElige una opcion: ' >&2
+    read -r selection || return 1
+  fi
+
+  if ! [[ "$selection" =~ ^[0-9]+$ ]] || [ "$selection" -lt 1 ] || [ "$selection" -gt "${#options[@]}" ]; then
+    return 1
+  fi
+  printf '%s\n' "$selection"
+}
+
+menu_multi_select() {
+  local title="$1"
+  local selected_csv="$2"
+  shift 2
+  local options=("$@")
+  local selection
+
+  if [ -x "$MENU_HELPER" ]; then
+    selection="$(CUSTODIO_MENU_MODE=multi CUSTODIO_MENU_SELECTED="$selected_csv" "$MENU_HELPER" "$title" "${options[@]}" "Guardar cambios" "Cancelar")" || return 1
+  else
+    return 1
+  fi
+  printf '%s\n' "$selection"
+}
+
+print_rule_summary() {
+  local label="$1"
+  local csv_rules="$2"
+  local count=0
+  local item
+  local -a items=()
+
+  IFS=',' read -r -a items <<<"$csv_rules"
+  for item in "${items[@]}"; do
+    item="$(printf '%s' "$item" | sed 's/^ *//; s/ *$//')"
+    [ -z "$item" ] && continue
+    count=$((count + 1))
+  done
+
+  printf '%s\n' "$(color_text '36' "$label ($count)")"
+  if [ "$count" -eq 0 ]; then
+    printf '  - (sin reglas)\n'
+    return
+  fi
+
+  for item in "${items[@]}"; do
+    item="$(printf '%s' "$item" | sed 's/^ *//; s/ *$//')"
+    [ -z "$item" ] && continue
+    printf '  • %s\n' "$item"
+  done
+}
+
+print_two_lists_side_by_side() {
+  local left_title="$1"
+  local left_csv="$2"
+  local right_title="$3"
+  local right_csv="$4"
+  local width col_width idx left_line right_line
+  local -a left_lines=() right_lines=()
+
+  IFS=',' read -r -a left_items <<<"$left_csv"
+  IFS=',' read -r -a right_items <<<"$right_csv"
+
+  left_lines+=("$(color_text '36' "$left_title")")
+  right_lines+=("$(color_text '36' "$right_title")")
+  for left_line in "${left_items[@]}"; do
+    left_line="$(printf '%s' "$left_line" | sed 's/^ *//; s/ *$//')"
+    [ -n "$left_line" ] && left_lines+=("  • $left_line")
+  done
+  for right_line in "${right_items[@]}"; do
+    right_line="$(printf '%s' "$right_line" | sed 's/^ *//; s/ *$//')"
+    [ -n "$right_line" ] && right_lines+=("  • $right_line")
+  done
+
+  [ "${#left_lines[@]}" -gt 1 ] || left_lines+=("  - (sin reglas)")
+  [ "${#right_lines[@]}" -gt 1 ] || right_lines+=("  - (sin reglas)")
+
+  width="$(terminal_width)"
+  if [ "$width" -lt 110 ]; then
+    print_rule_summary "$left_title" "$left_csv"
+    printf '\n'
+    print_rule_summary "$right_title" "$right_csv"
+    return
+  fi
+
+  col_width=$(( (width - 4) / 2 ))
+  [ "$col_width" -lt 35 ] && col_width=35
+  local max_lines="${#left_lines[@]}"
+  [ "${#right_lines[@]}" -gt "$max_lines" ] && max_lines="${#right_lines[@]}"
+
+  for idx in $(seq 0 $((max_lines - 1))); do
+    left_line="${left_lines[$idx]:-}"
+    right_line="${right_lines[$idx]:-}"
+    printf "%-${col_width}s  %s\n" "$left_line" "$right_line"
+  done
+}
+
+format_scope_name() {
+  local scope="$1"
+  case "$scope" in
+    openclaw-global) printf '%s' "$(color_text '34;1' 'OPENCLAW GLOBAL')" ;;
+    agent/*) printf '%s' "$(color_text '34;1' "$(printf '%s' "${scope#agent/}" | tr '[:lower:]' '[:upper:]')")" ;;
+    *) printf '%s' "$(color_text '34;1' "$scope")" ;;
+  esac
+}
+
+print_scope_status_block() {
+  local scope="$1"
+  load_scope_state "$scope"
+  printf '%s\n' "$(format_scope_name "$scope")"
+  print_kv "Estado actual" "$(pretty_scope_mode "$SCOPE_MODE")"
+  print_snapshot_summary "$scope" "Ultimo backup" "${SCOPE_LAST_SNAPSHOT_ID:-}"
+  print_snapshot_summary "$scope" "Ultima restaurable" "${SCOPE_LAST_RESTORABLE_SNAPSHOT_ID:-}"
+  print_snapshot_summary "$scope" "Confirmada" "${SCOPE_CURRENT_CONFIRMED_SNAPSHOT_ID:-}"
+  print_kv "Pendientes" "$(format_pending_uploads "${SCOPE_PENDING_UPLOADS:-}")"
+}
+
+print_snapshot_catalog_entry() {
+  local scope="$1"
+  local snapshot_id="$2"
+  load_record "$scope" "$snapshot_id"
+  snapshot_origin_components_for_current_record
+  local completeness flags=()
+  completeness="$(snapshot_completeness_for_current_record)"
+  [ "${RECORD_IS_CONFIRMED:-no}" = "yes" ] && flags+=("$(color_text '32;1' 'confirmada')")
+  [ "${RECORD_IS_CURRENTLY_DEPLOYED:-no}" = "yes" ] && flags+=("$(color_text '33;1' 'desplegada')")
+  [ "${RECORD_IS_PRECHANGE_SAFEGUARD:-no}" = "yes" ] && flags+=("$(color_text '31;1' 'pre-cambio')")
+  [ "${RECORD_IS_LAST_RESTORABLE:-no}" = "yes" ] && flags+=("$(color_text '32' 'restaurable')")
+  printf '  • %s %s' "$snapshot_id" "$(status_badge "$completeness")"
+  [ "${#flags[@]}" -gt 0 ] && printf '  %s' "$(join_by ', ' "${flags[@]}")"
+  printf '\n'
+  if [ "$scope" = "openclaw-global" ]; then
+    printf '    %s: %s\n' "$(subtle_text 'sensible')" "$SNAPSHOT_ORIGIN_SENSITIVE"
+  else
+    printf '    %s: %s\n' "$(subtle_text 'no sensible')" "$SNAPSHOT_ORIGIN_NONSENSITIVE"
+    printf '    %s: %s\n' "$(subtle_text 'sensible')" "$SNAPSHOT_ORIGIN_SENSITIVE"
+  fi
+}
+
+confirm() {
+  local prompt="${1:-Confirmar}"
+  local selection
+  selection="$(menu_select "$prompt" "Confirmar" "Cancelar")" || return 1
+  case "$selection" in
+    1) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+input_screen() {
+  local path="$1"
+  local label="$2"
+  local current_value="${3:-}"
+  header "$path"
+  [ -n "$current_value" ] && printf 'Valor actual: %s\n\n' "$current_value"
+  printf '%s\n> ' "$label"
+}
+
+sanitize_scope() {
+  printf '%s' "$1" | tr '/:' '__'
+}
+
+scope_state_file() {
+  printf '%s/%s.env\n' "$SCOPES_DIR" "$(sanitize_scope "$1")"
+}
+
+scope_catalog_dir() {
+  local dir="$CATALOG_DIR/$(sanitize_scope "$1")"
+  mkdir -p "$dir"
+  printf '%s\n' "$dir"
+}
+
+catalog_record_file() {
+  local scope="$1"
+  local snapshot_id="$2"
+  printf '%s/%s.env\n' "$(scope_catalog_dir "$scope")" "$snapshot_id"
+}
+
+list_agent_ids() {
+  find "$OPENCLAW_ROOT/agents" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+}
+
+workspace_for_agent() {
+  local agent_id="$1"
+  local candidate
+
+  if [ "$agent_id" = "main" ] && [ -d "$OPENCLAW_ROOT/workspace" ]; then
+    printf '%s\n' "$OPENCLAW_ROOT/workspace"
+    return 0
+  fi
+
+  candidate="$OPENCLAW_ROOT/workspace-$agent_id"
+  [ -d "$candidate" ] || die "no encontre workspace para el agente $agent_id"
+  printf '%s\n' "$candidate"
+}
+
+agent_dir_for_agent() {
+  local candidate="$OPENCLAW_ROOT/agents/$1/agent"
+  [ -d "$candidate" ] || die "no encontre agentDir para $1"
+  printf '%s\n' "$candidate"
+}
+
+sessions_dir_for_agent() {
+  local candidate="$OPENCLAW_ROOT/agents/$1/sessions"
+  [ -d "$candidate" ] || die "no encontre sessions para $1"
+  printf '%s\n' "$candidate"
+}
+
+scope_label() {
+  case "$1" in
+    openclaw-global) printf 'OpenClaw global\n' ;;
+    agent/*) printf 'Agente %s\n' "${1#agent/}" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+load_config() {
+  CONFIG_TIMEZONE="UTC"
+  CONFIG_CRON_TIME="00:00"
+  CONFIG_RETENTION_LOCAL_SENSITIVE="10"
+  CONFIG_RETENTION_LOCAL_NONSENSITIVE="10"
+  CONFIG_RETENTION_DRIVE_SENSITIVE="all"
+  CONFIG_RETENTION_GITHUB_NONSENSITIVE="all"
+  CONFIG_GITHUB_REPO="${CUSTODIO_GITHUB_REPO:-}"
+  CONFIG_DRIVE_TARGET="${CUSTODIO_DRIVE_TARGET:-}"
+  CONFIG_PASSPHRASE_VERSION_ID="v1"
+  CONFIG_JOB_ORDER="openclaw_then_general"
+  CONFIG_LAST_RETRY_NOTE=""
+  CONFIG_NONSENSITIVE_INCLUDE_RULES="AGENTS.md,HEARTBEAT.md,IDENTITY.md,MEMORY.md,SOUL.md,TOOLS.md,USER.md,CONFIG_INICIAL.md,*.md,*.txt,*.json,*.toml,*.yaml,*.yml,.gitignore,.editorconfig,bin/**,docs/**,skills/**,memory/**,exports/**,installer/**,templates/**,assets/**,references/**,prompts/**,emergency/state/**"
+  CONFIG_NONSENSITIVE_EXCLUDE_RULES=".git/**,.env,.env.*,*.sqlite,*.sqlite-*,*.sqlite.*,*.db,*.key,*.pem,*.enc,*secret*,*token*,*credential*,*oauth*,node_modules/**,__pycache__/**,vendor/**,dist/**,emergency/**,*.tgz,*.tar.gz"
+  local legacy_include="docs,skills,memory,exports,*.md"
+  local legacy_exclude=".git,.env,.env.*,*.sqlite,*.db,*secret*,*token*,*credential*,*oauth*,node_modules,__pycache__"
+  local pre_bundle_fix_include="AGENTS.md,HEARTBEAT.md,IDENTITY.md,MEMORY.md,SOUL.md,TOOLS.md,USER.md,CONFIG_INICIAL.md,*.md,*.txt,*.json,*.toml,*.yaml,*.yml,.gitignore,.editorconfig,bin/**,docs/**,skills/**,memory/**,exports/**,installer/**,templates/**,assets/**,references/**,prompts/**,dist/custodio-docker-package-*.tar.gz,emergency/state/**"
+
+  if [ -f "$CONFIG_FILE" ]; then
+    # shellcheck disable=SC1090
+    source "$CONFIG_FILE"
+  fi
+
+  if [ -n "${CUSTODIO_GITHUB_REPO:-}" ]; then
+    CONFIG_GITHUB_REPO="$CUSTODIO_GITHUB_REPO"
+  fi
+  if [ -n "${CUSTODIO_DRIVE_TARGET:-}" ]; then
+    CONFIG_DRIVE_TARGET="$CUSTODIO_DRIVE_TARGET"
+  fi
+
+  if [ "$CONFIG_NONSENSITIVE_INCLUDE_RULES" = "$legacy_include" ] || [ "$CONFIG_NONSENSITIVE_INCLUDE_RULES" = "$pre_bundle_fix_include" ]; then
+    CONFIG_NONSENSITIVE_INCLUDE_RULES="AGENTS.md,HEARTBEAT.md,IDENTITY.md,MEMORY.md,SOUL.md,TOOLS.md,USER.md,CONFIG_INICIAL.md,*.md,*.txt,*.json,*.toml,*.yaml,*.yml,.gitignore,.editorconfig,bin/**,docs/**,skills/**,memory/**,exports/**,installer/**,templates/**,assets/**,references/**,prompts/**,emergency/state/**"
+  fi
+  if [ "$CONFIG_NONSENSITIVE_EXCLUDE_RULES" = "$legacy_exclude" ]; then
+    CONFIG_NONSENSITIVE_EXCLUDE_RULES=".git/**,.env,.env.*,*.sqlite,*.sqlite-*,*.sqlite.*,*.db,*.key,*.pem,*.enc,*secret*,*token*,*credential*,*oauth*,node_modules/**,__pycache__/**,vendor/**,dist/**,emergency/**,*.tgz,*.tar.gz"
+  fi
+  CONFIG_NONSENSITIVE_INCLUDE_RULES="$(printf '%s' "$CONFIG_NONSENSITIVE_INCLUDE_RULES" | sed \
+    -e 's#dist/custodio-docker-package-\*\.tar\.gz,##g' \
+    -e 's#,dist/custodio-docker-package-\*\.tar\.gz##g' \
+    -e 's#dist/custodio-docker-package-\*\.tar\.gz##g' \
+    -e 's/,,*/,/g' \
+    -e 's/^,//' \
+    -e 's/,$//')"
+}
+
+initialize_runtime() {
+  local mode="${1:-quiet}"
+  local local_count gh_count drive_count sync_res sync_up sync_down sync_pending
+  load_config
+  save_config
+  if [ "$mode" = "wizard" ]; then
+    header "Custodio > Carga inicial"
+  fi
+  [ "$mode" = "wizard" ] && loading_stage "Cargando configuracion" "ok" "zona $CONFIG_TIMEZONE, horario $CONFIG_CRON_TIME"
+
+  local_count="$(count_local_snapshot_ids)"
+  [ "$mode" = "wizard" ] && loading_stage "Escaneando backups locales" "ok" "$local_count detectados"
+
+  if [ "$(github_status)" = "configurado_y_validado" ]; then
+    if [ "$mode" = "wizard" ]; then
+      if run_stage_command "Consultando GitHub" "consultando snapshots recientes" discover_github_remote_metadata; then
+        gh_count="$RUN_STAGE_OUTPUT"
+        loading_stage "Consultando GitHub" "ok" "$gh_count snapshots recientes"
+      else
+        loading_stage "Consultando GitHub" "error" "no se pudo consultar remoto"
+      fi
+    else
+      gh_count="$(discover_github_remote_metadata 2>/dev/null || printf '0')"
+    fi
+  else
+    rm -rf "$REMOTE_GITHUB_DIR"
+    mkdir -p "$REMOTE_GITHUB_DIR"
+    [ "$mode" = "wizard" ] && loading_stage "Consultando GitHub" "omitido" "no configurado o no validado"
+  fi
+
+  if [ "$(drive_status)" = "configurado_y_validado" ]; then
+    if [ "$mode" = "wizard" ]; then
+      if run_stage_command "Consultando Drive" "consultando snapshots recientes" discover_drive_remote_metadata; then
+        drive_count="$RUN_STAGE_OUTPUT"
+        loading_stage "Consultando Drive" "ok" "$drive_count snapshots recientes"
+      else
+        loading_stage "Consultando Drive" "error" "no se pudo consultar remoto"
+      fi
+    else
+      drive_count="$(discover_drive_remote_metadata 2>/dev/null || printf '0')"
+    fi
+  else
+    rm -rf "$REMOTE_DRIVE_DIR"
+    mkdir -p "$REMOTE_DRIVE_DIR"
+    [ "$mode" = "wizard" ] && loading_stage "Consultando Drive" "omitido" "no configurado o no validado"
+  fi
+
+  if [ "$mode" = "wizard" ]; then
+    run_stage_command "Reconstruyendo catalogo" "actualizando catalogo efectivo" sync_catalog_from_sources >/dev/null
+    loading_stage "Reconstruyendo catalogo" "ok" "catalogo efectivo actualizado"
+  else
+    sync_catalog_from_sources
+  fi
+
+  if [ "$mode" = "wizard" ]; then
+    run_stage_command "Sincronizando pendientes" "subiendo faltantes y descargando recientes" sync_incremental_recent_window
+    sync_res="$RUN_STAGE_OUTPUT"
+  else
+    sync_res="$(sync_incremental_recent_window)"
+  fi
+  IFS='|' read -r sync_up sync_down sync_pending <<<"$sync_res"
+  sync_catalog_from_sources
+  if [ "$mode" = "wizard" ]; then
+    loading_stage "Sincronizando pendientes" "ok" "subidos=$sync_up descargados=$sync_down pendientes=$sync_pending"
+    loading_stage "Abriendo wizard" "ok" ""
+  fi
+}
+
+save_config() {
+  mkdir -p "$(dirname "$CONFIG_FILE")"
+  write_kv_file "$CONFIG_FILE" \
+    CONFIG_TIMEZONE "$CONFIG_TIMEZONE" \
+    CONFIG_CRON_TIME "$CONFIG_CRON_TIME" \
+    CONFIG_RETENTION_LOCAL_SENSITIVE "$CONFIG_RETENTION_LOCAL_SENSITIVE" \
+    CONFIG_RETENTION_LOCAL_NONSENSITIVE "$CONFIG_RETENTION_LOCAL_NONSENSITIVE" \
+    CONFIG_RETENTION_DRIVE_SENSITIVE "$CONFIG_RETENTION_DRIVE_SENSITIVE" \
+    CONFIG_RETENTION_GITHUB_NONSENSITIVE "$CONFIG_RETENTION_GITHUB_NONSENSITIVE" \
+    CONFIG_GITHUB_REPO "$CONFIG_GITHUB_REPO" \
+    CONFIG_DRIVE_TARGET "$CONFIG_DRIVE_TARGET" \
+    CONFIG_PASSPHRASE_VERSION_ID "$CONFIG_PASSPHRASE_VERSION_ID" \
+    CONFIG_JOB_ORDER "$CONFIG_JOB_ORDER" \
+    CONFIG_LAST_RETRY_NOTE "$CONFIG_LAST_RETRY_NOTE" \
+    CONFIG_NONSENSITIVE_INCLUDE_RULES "$CONFIG_NONSENSITIVE_INCLUDE_RULES" \
+    CONFIG_NONSENSITIVE_EXCLUDE_RULES "$CONFIG_NONSENSITIVE_EXCLUDE_RULES"
+}
+
+load_scope_state() {
+  local scope="$1"
+  SCOPE_MODE="live"
+  SCOPE_CURRENT_DEPLOYED_SNAPSHOT_ID=""
+  SCOPE_CURRENT_CONFIRMED_SNAPSHOT_ID=""
+  SCOPE_LAST_SNAPSHOT_ID=""
+  SCOPE_LAST_RESTORABLE_SNAPSHOT_ID=""
+  SCOPE_PRECHANGE_SNAPSHOT_ID=""
+  SCOPE_PRECHANGE_MODE=""
+  SCOPE_LAST_OPERATION=""
+  SCOPE_LAST_BACKUP_AT=""
+  SCOPE_LAST_RESTORE_AT=""
+  SCOPE_PENDING_UPLOADS=""
+
+  local file
+  file="$(scope_state_file "$scope")"
+  if [ -f "$file" ]; then
+    # shellcheck disable=SC1090
+    source "$file"
+  fi
+}
+
+write_kv_file() {
+  local file="$1"
+  shift
+  : >"$file"
+  local key value
+  while [ "$#" -gt 0 ]; do
+    key="$1"
+    value="${2-}"
+    value="${value//\'/\'\\\'\'}"
+    printf "%s='%s'\n" "$key" "$value" >>"$file"
+    shift 2
+  done
+}
+
+save_scope_state() {
+  local scope="$1"
+  local file
+  file="$(scope_state_file "$scope")"
+  write_kv_file "$file" \
+    SCOPE_MODE "$SCOPE_MODE" \
+    SCOPE_CURRENT_DEPLOYED_SNAPSHOT_ID "$SCOPE_CURRENT_DEPLOYED_SNAPSHOT_ID" \
+    SCOPE_CURRENT_CONFIRMED_SNAPSHOT_ID "$SCOPE_CURRENT_CONFIRMED_SNAPSHOT_ID" \
+    SCOPE_LAST_SNAPSHOT_ID "$SCOPE_LAST_SNAPSHOT_ID" \
+    SCOPE_LAST_RESTORABLE_SNAPSHOT_ID "$SCOPE_LAST_RESTORABLE_SNAPSHOT_ID" \
+    SCOPE_PRECHANGE_SNAPSHOT_ID "$SCOPE_PRECHANGE_SNAPSHOT_ID" \
+    SCOPE_PRECHANGE_MODE "$SCOPE_PRECHANGE_MODE" \
+    SCOPE_LAST_OPERATION "$SCOPE_LAST_OPERATION" \
+    SCOPE_LAST_BACKUP_AT "$SCOPE_LAST_BACKUP_AT" \
+    SCOPE_LAST_RESTORE_AT "$SCOPE_LAST_RESTORE_AT" \
+    SCOPE_PENDING_UPLOADS "$SCOPE_PENDING_UPLOADS"
+}
+
+record_defaults() {
+  RECORD_SCOPE_ID=""
+  RECORD_SCOPE_TYPE=""
+  RECORD_SNAPSHOT_ID=""
+  RECORD_CREATED_AT=""
+  RECORD_KIND=""
+  RECORD_SENSITIVITY=""
+  RECORD_LABEL=""
+  RECORD_NOTES=""
+  RECORD_IS_LIVE_REFERENCE="no"
+  RECORD_IS_LAST_SNAPSHOT="no"
+  RECORD_IS_LAST_RESTORABLE="no"
+  RECORD_IS_CONFIRMED="no"
+  RECORD_IS_CURRENTLY_DEPLOYED="no"
+  RECORD_IS_PRECHANGE_SAFEGUARD="no"
+  RECORD_LOCAL_NONSENSITIVE_STATUS="missing"
+  RECORD_GITHUB_NONSENSITIVE_STATUS="missing"
+  RECORD_LOCAL_SENSITIVE_STATUS="missing"
+  RECORD_DRIVE_SENSITIVE_STATUS="missing"
+  RECORD_PASSPHRASE_VERSION_ID="$CONFIG_PASSPHRASE_VERSION_ID"
+  RECORD_GITHUB_TARGET="$CONFIG_GITHUB_REPO"
+  RECORD_DRIVE_TARGET="$CONFIG_DRIVE_TARGET"
+  RECORD_MANIFEST_PATH=""
+}
+
+load_record() {
+  local scope="$1"
+  local snapshot_id="$2"
+  record_defaults
+  local file
+  file="$(catalog_record_file "$scope" "$snapshot_id")"
+  if [ -f "$file" ]; then
+    # shellcheck disable=SC1090
+    source "$file"
+  fi
+}
+
+save_record() {
+  local scope="$1"
+  local snapshot_id="$2"
+  local file
+  file="$(catalog_record_file "$scope" "$snapshot_id")"
+  write_kv_file "$file" \
+    RECORD_SCOPE_ID "$RECORD_SCOPE_ID" \
+    RECORD_SCOPE_TYPE "$RECORD_SCOPE_TYPE" \
+    RECORD_SNAPSHOT_ID "$RECORD_SNAPSHOT_ID" \
+    RECORD_CREATED_AT "$RECORD_CREATED_AT" \
+    RECORD_KIND "$RECORD_KIND" \
+    RECORD_SENSITIVITY "$RECORD_SENSITIVITY" \
+    RECORD_LABEL "$RECORD_LABEL" \
+    RECORD_NOTES "$RECORD_NOTES" \
+    RECORD_IS_LIVE_REFERENCE "$RECORD_IS_LIVE_REFERENCE" \
+    RECORD_IS_LAST_SNAPSHOT "$RECORD_IS_LAST_SNAPSHOT" \
+    RECORD_IS_LAST_RESTORABLE "$RECORD_IS_LAST_RESTORABLE" \
+    RECORD_IS_CONFIRMED "$RECORD_IS_CONFIRMED" \
+    RECORD_IS_CURRENTLY_DEPLOYED "$RECORD_IS_CURRENTLY_DEPLOYED" \
+    RECORD_IS_PRECHANGE_SAFEGUARD "$RECORD_IS_PRECHANGE_SAFEGUARD" \
+    RECORD_LOCAL_NONSENSITIVE_STATUS "$RECORD_LOCAL_NONSENSITIVE_STATUS" \
+    RECORD_GITHUB_NONSENSITIVE_STATUS "$RECORD_GITHUB_NONSENSITIVE_STATUS" \
+    RECORD_LOCAL_SENSITIVE_STATUS "$RECORD_LOCAL_SENSITIVE_STATUS" \
+    RECORD_DRIVE_SENSITIVE_STATUS "$RECORD_DRIVE_SENSITIVE_STATUS" \
+    RECORD_PASSPHRASE_VERSION_ID "$RECORD_PASSPHRASE_VERSION_ID" \
+    RECORD_GITHUB_TARGET "$RECORD_GITHUB_TARGET" \
+    RECORD_DRIVE_TARGET "$RECORD_DRIVE_TARGET" \
+    RECORD_MANIFEST_PATH "$RECORD_MANIFEST_PATH"
+}
+
+record_snapshot() {
+  local scope="$1"
+  local snapshot_id="$2"
+  local scope_type="$3"
+  local kind="$4"
+  local sensitivity="$5"
+  local local_ns="$6"
+  local gh_ns="$7"
+  local local_s="$8"
+  local drive_s="$9"
+  local prechange="${10:-no}"
+  local label="${11:-}"
+  local notes="${12:-}"
+  local manifest="${13:-}"
+
+  load_record "$scope" "$snapshot_id"
+  RECORD_SCOPE_ID="$scope"
+  RECORD_SCOPE_TYPE="$scope_type"
+  RECORD_SNAPSHOT_ID="$snapshot_id"
+  [ -n "$RECORD_CREATED_AT" ] || RECORD_CREATED_AT="$(now_iso)"
+  RECORD_KIND="$kind"
+  RECORD_SENSITIVITY="$sensitivity"
+  RECORD_LABEL="$label"
+  RECORD_NOTES="$notes"
+  RECORD_LOCAL_NONSENSITIVE_STATUS="$local_ns"
+  RECORD_GITHUB_NONSENSITIVE_STATUS="$gh_ns"
+  RECORD_LOCAL_SENSITIVE_STATUS="$local_s"
+  RECORD_DRIVE_SENSITIVE_STATUS="$drive_s"
+  RECORD_PASSPHRASE_VERSION_ID="$CONFIG_PASSPHRASE_VERSION_ID"
+  RECORD_GITHUB_TARGET="$CONFIG_GITHUB_REPO"
+  RECORD_DRIVE_TARGET="$CONFIG_DRIVE_TARGET"
+  RECORD_IS_PRECHANGE_SAFEGUARD="$prechange"
+  RECORD_MANIFEST_PATH="$manifest"
+  save_record "$scope" "$snapshot_id"
+}
+
+mark_scope_snapshot_flags() {
+  local scope="$1"
+  local snapshot_id="$2"
+  local flag="$3"
+  local value="$4"
+  local file
+
+  find "$(scope_catalog_dir "$scope")" -mindepth 1 -maxdepth 1 -type f -name '*.env' | while read -r file; do
+    # shellcheck disable=SC1090
+    source "$file"
+    case "$flag" in
+      confirmed) RECORD_IS_CONFIRMED="no" ;;
+      deployed) RECORD_IS_CURRENTLY_DEPLOYED="no" ;;
+      last_snapshot) RECORD_IS_LAST_SNAPSHOT="no" ;;
+      last_restorable) RECORD_IS_LAST_RESTORABLE="no" ;;
+      live_reference) RECORD_IS_LIVE_REFERENCE="no" ;;
+    esac
+    if [ "$(basename "$file" .env)" = "$snapshot_id" ]; then
+      case "$flag" in
+        confirmed) RECORD_IS_CONFIRMED="$value" ;;
+        deployed) RECORD_IS_CURRENTLY_DEPLOYED="$value" ;;
+        last_snapshot) RECORD_IS_LAST_SNAPSHOT="$value" ;;
+        last_restorable) RECORD_IS_LAST_RESTORABLE="$value" ;;
+        live_reference) RECORD_IS_LIVE_REFERENCE="$value" ;;
+      esac
+    fi
+    write_kv_file "$file" \
+      RECORD_SCOPE_ID "$RECORD_SCOPE_ID" \
+      RECORD_SCOPE_TYPE "$RECORD_SCOPE_TYPE" \
+      RECORD_SNAPSHOT_ID "$RECORD_SNAPSHOT_ID" \
+      RECORD_CREATED_AT "$RECORD_CREATED_AT" \
+      RECORD_KIND "$RECORD_KIND" \
+      RECORD_SENSITIVITY "$RECORD_SENSITIVITY" \
+      RECORD_LABEL "$RECORD_LABEL" \
+      RECORD_NOTES "$RECORD_NOTES" \
+      RECORD_IS_LIVE_REFERENCE "$RECORD_IS_LIVE_REFERENCE" \
+      RECORD_IS_LAST_SNAPSHOT "$RECORD_IS_LAST_SNAPSHOT" \
+      RECORD_IS_LAST_RESTORABLE "$RECORD_IS_LAST_RESTORABLE" \
+      RECORD_IS_CONFIRMED "$RECORD_IS_CONFIRMED" \
+      RECORD_IS_CURRENTLY_DEPLOYED "$RECORD_IS_CURRENTLY_DEPLOYED" \
+      RECORD_IS_PRECHANGE_SAFEGUARD "$RECORD_IS_PRECHANGE_SAFEGUARD" \
+      RECORD_LOCAL_NONSENSITIVE_STATUS "$RECORD_LOCAL_NONSENSITIVE_STATUS" \
+      RECORD_GITHUB_NONSENSITIVE_STATUS "$RECORD_GITHUB_NONSENSITIVE_STATUS" \
+      RECORD_LOCAL_SENSITIVE_STATUS "$RECORD_LOCAL_SENSITIVE_STATUS" \
+      RECORD_DRIVE_SENSITIVE_STATUS "$RECORD_DRIVE_SENSITIVE_STATUS" \
+      RECORD_PASSPHRASE_VERSION_ID "$RECORD_PASSPHRASE_VERSION_ID" \
+      RECORD_GITHUB_TARGET "$RECORD_GITHUB_TARGET" \
+      RECORD_DRIVE_TARGET "$RECORD_DRIVE_TARGET" \
+      RECORD_MANIFEST_PATH "$RECORD_MANIFEST_PATH"
+  done
+}
+
+snapshot_id_sort_desc() {
+  sort -r
+}
+
+snapshot_id_base() {
+  printf '%s\n' "${1%%_*}"
+}
+
+snapshot_id_to_iso() {
+  local id
+  id="$(snapshot_id_base "$1")"
+  if [[ "$id" =~ ^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z(_prechange)?$ ]]; then
+    printf '%s-%s-%sT%s:%s:%sZ\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}" "${BASH_REMATCH[6]}"
+  else
+    now_iso
+  fi
+}
+
+snapshot_id_in_discovery_window() {
+  local snapshot_id="$1"
+  local snapshot_epoch now_epoch cutoff_epoch
+  snapshot_epoch="$(snapshot_id_to_epoch "$(snapshot_id_base "$snapshot_id")")"
+  now_epoch="$(date -u +%s)"
+  cutoff_epoch=$((now_epoch - (DISCOVERY_WINDOW_DAYS * 86400)))
+  [ "$snapshot_epoch" -ge "$cutoff_epoch" ]
+}
+
+github_remote_meta_file() {
+  printf '%s/%s.env\n' "$REMOTE_GITHUB_DIR" "$1"
+}
+
+drive_remote_scope_dir() {
+  local scope="$1"
+  local dir="$REMOTE_DRIVE_DIR/$(sanitize_scope "$scope")"
+  mkdir -p "$dir"
+  printf '%s\n' "$dir"
+}
+
+drive_remote_meta_file() {
+  local scope="$1"
+  local snapshot_id="$2"
+  printf '%s/%s.env\n' "$(drive_remote_scope_dir "$scope")" "$snapshot_id"
+}
+
+save_github_remote_snapshot_meta() {
+  local snapshot_id="$1"
+  local workspaces_csv="$2"
+  cat >"$(github_remote_meta_file "$snapshot_id")" <<EOF
+GITHUB_REMOTE_SNAPSHOT_ID=$snapshot_id
+GITHUB_REMOTE_WORKSPACES=$workspaces_csv
+EOF
+}
+
+save_github_remote_snapshot_meta_from_local() {
+  local snapshot_id="$1"
+  local workspace_name names=()
+  if [ -d "$LOCAL_ROOT/nonsensitive/$snapshot_id" ]; then
+    while read -r workspace_name; do
+      [ -n "$workspace_name" ] || continue
+      [ "$workspace_name" = "manifest.txt" ] && continue
+      names+=("$workspace_name")
+    done < <(find "$LOCAL_ROOT/nonsensitive/$snapshot_id" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
+  fi
+  save_github_remote_snapshot_meta "$snapshot_id" "$(IFS=,; printf '%s' "${names[*]}")"
+}
+
+github_remote_has_agent_snapshot() {
+  local snapshot_id="$1"
+  local agent_id="$2"
+  local file workspace_name value
+  file="$(github_remote_meta_file "$snapshot_id")"
+  [ -f "$file" ] || return 1
+  # shellcheck disable=SC1090
+  source "$file"
+  if [ "$agent_id" = "main" ]; then
+    workspace_name="workspace"
+  else
+    workspace_name="workspace-$agent_id"
+  fi
+  IFS=',' read -r -a values <<<"${GITHUB_REMOTE_WORKSPACES:-}"
+  for value in "${values[@]}"; do
+    [ "$value" = "$workspace_name" ] && return 0
+  done
+  return 1
+}
+
+drive_remote_has_snapshot() {
+  [ -f "$(drive_remote_meta_file "$1" "$2")" ]
+}
+
+save_drive_remote_snapshot_meta() {
+  local scope="$1"
+  local snapshot_id="$2"
+  write_remote_meta_file "$(drive_remote_meta_file "$scope" "$snapshot_id")" \
+    "DRIVE_REMOTE_SCOPE=$scope" \
+    "DRIVE_REMOTE_SNAPSHOT_ID=$snapshot_id"
+}
+
+manifest_value() {
+  local file="$1"
+  local key="$2"
+  [ -f "$file" ] || return 1
+  awk -F= -v target="$key" '$1 == target {print substr($0, index($0, "=") + 1); exit}' "$file"
+}
+
+local_workspace_snapshot_path() {
+  local snapshot_id="$1"
+  local agent_id="$2"
+  if [ "$agent_id" = "main" ]; then
+    printf '%s/nonsensitive/%s/workspace\n' "$LOCAL_ROOT" "$snapshot_id"
+  else
+    printf '%s/nonsensitive/%s/workspace-%s\n' "$LOCAL_ROOT" "$snapshot_id" "$agent_id"
+  fi
+}
+
+github_workspace_snapshot_path() {
+  local snapshot_id="$1"
+  local agent_id="$2"
+  if [ "$agent_id" = "main" ]; then
+    printf '%s/snapshots/%s/workspace\n' "$GITHUB_MIRROR" "$snapshot_id"
+  else
+    printf '%s/snapshots/%s/workspace-%s\n' "$GITHUB_MIRROR" "$snapshot_id" "$agent_id"
+  fi
+}
+
+openclaw_sensitive_snapshot_path() {
+  local snapshot_id="$1"
+  printf '%s/openclaw/%s/openclaw-global.tar.gz.enc\n' "$LOCAL_ROOT" "$snapshot_id"
+}
+
+agent_sensitive_snapshot_path() {
+  local agent_id="$1"
+  local snapshot_id="$2"
+  printf '%s/sensitive/%s/%s/%s-full.tar.gz.enc\n' "$LOCAL_ROOT" "$agent_id" "$snapshot_id" "$agent_id"
+}
+
+agent_env_bundle_path() {
+  local agent_id="$1"
+  local snapshot_id="$2"
+  printf '%s/sensitive/%s/%s/%s-env.tar.gz.enc\n' "$LOCAL_ROOT" "$agent_id" "$snapshot_id" "$agent_id"
+}
+
+snapshot_sources_for_agent() {
+  local snapshot_id="$1"
+  local agent_id="$2"
+  local has_local_ns="no" has_gh_ns="no" has_local_s="no"
+
+  [ -d "$(local_workspace_snapshot_path "$snapshot_id" "$agent_id")" ] && has_local_ns="yes"
+  { [ -d "$(github_workspace_snapshot_path "$snapshot_id" "$agent_id")" ] || github_remote_has_agent_snapshot "$snapshot_id" "$agent_id"; } && has_gh_ns="yes"
+  if [ -f "$(agent_sensitive_snapshot_path "$agent_id" "$snapshot_id")" ] || [ -f "$(agent_env_bundle_path "$agent_id" "$snapshot_id")" ]; then
+    has_local_s="yes"
+  fi
+
+  printf '%s|%s|%s\n' "$has_local_ns" "$has_gh_ns" "$has_local_s"
+}
+
+snapshot_sources_for_openclaw() {
+  local snapshot_id="$1"
+  local has_local_s="no"
+  [ -f "$(openclaw_sensitive_snapshot_path "$snapshot_id")" ] && has_local_s="yes"
+  printf '%s\n' "$has_local_s"
+}
+
+known_snapshot_ids_for_scope() {
+  local scope="$1"
+  {
+    if [ "$scope" = "openclaw-global" ]; then
+      find "$LOCAL_ROOT/openclaw" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null || true
+      find "$(drive_remote_scope_dir "$scope")" -mindepth 1 -maxdepth 1 -type f -name '*.env' -printf '%f\n' 2>/dev/null | sed 's/\.env$//' || true
+    else
+      local agent_id="${scope#agent/}"
+      while read -r sid; do
+        if [ -d "$(local_workspace_snapshot_path "$sid" "$agent_id")" ]; then
+          printf '%s\n' "$sid"
+        fi
+      done < <(find "$LOCAL_ROOT/nonsensitive" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null || true)
+      while read -r sid; do
+        if [ -d "$(github_workspace_snapshot_path "$sid" "$agent_id")" ]; then
+          printf '%s\n' "$sid"
+        fi
+      done < <(find "$GITHUB_MIRROR/snapshots" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null || true)
+      while read -r sid; do
+        if github_remote_has_agent_snapshot "$sid" "$agent_id"; then
+          printf '%s\n' "$sid"
+        fi
+      done < <(find "$REMOTE_GITHUB_DIR" -mindepth 1 -maxdepth 1 -type f -name '*.env' -printf '%f\n' 2>/dev/null | sed 's/\.env$//' || true)
+      find "$LOCAL_ROOT/sensitive/$agent_id" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null || true
+      find "$(drive_remote_scope_dir "$scope")" -mindepth 1 -maxdepth 1 -type f -name '*.env' -printf '%f\n' 2>/dev/null | sed 's/\.env$//' || true
+    fi
+    find "$(scope_catalog_dir "$scope")" -mindepth 1 -maxdepth 1 -type f -name '*.env' -printf '%f\n' 2>/dev/null | sed 's/\.env$//' || true
+  } | awk 'NF {print $0}' | sort -u | snapshot_id_sort_desc
+}
+
+record_is_restorable_for_scope() {
+  local scope="$1"
+  if [ "$scope" = "openclaw-global" ]; then
+    [ "${RECORD_LOCAL_SENSITIVE_STATUS:-missing}" = "ok" ] || [ "${RECORD_DRIVE_SENSITIVE_STATUS:-missing}" = "ok" ]
+    return
+  fi
+
+  local has_ns="no" has_sensitive="no"
+  [ "${RECORD_LOCAL_NONSENSITIVE_STATUS:-missing}" = "ok" ] && has_ns="yes"
+  [ "${RECORD_GITHUB_NONSENSITIVE_STATUS:-missing}" = "ok" ] && has_ns="yes"
+  [ "${RECORD_LOCAL_SENSITIVE_STATUS:-missing}" = "ok" ] && has_sensitive="yes"
+  [ "${RECORD_DRIVE_SENSITIVE_STATUS:-missing}" = "ok" ] && has_sensitive="yes"
+
+  [ "$has_ns" = "yes" ] && [ "$has_sensitive" = "yes" ]
+}
+
+rebuild_scope_state_from_catalog() {
+  local scope="$1"
+  local snapshot_id last_snapshot="" last_restorable="" pending_tokens=()
+  local preserved_confirmed preserved_deployed preserved_prechange preserved_mode
+
+  load_scope_state "$scope"
+  preserved_confirmed="$SCOPE_CURRENT_CONFIRMED_SNAPSHOT_ID"
+  preserved_deployed="$SCOPE_CURRENT_DEPLOYED_SNAPSHOT_ID"
+  preserved_prechange="$SCOPE_PRECHANGE_SNAPSHOT_ID"
+  preserved_mode="$SCOPE_MODE"
+
+  while read -r snapshot_id; do
+    [ -n "$snapshot_id" ] || continue
+    load_record "$scope" "$snapshot_id"
+
+    if [ "${RECORD_IS_PRECHANGE_SAFEGUARD:-no}" != "yes" ] && [ -z "$last_snapshot" ]; then
+      last_snapshot="$snapshot_id"
+    fi
+    if [ "${RECORD_IS_PRECHANGE_SAFEGUARD:-no}" != "yes" ] && [ -z "$last_restorable" ] && record_is_restorable_for_scope "$scope"; then
+      last_restorable="$snapshot_id"
+    fi
+
+    case "${RECORD_GITHUB_NONSENSITIVE_STATUS:-missing}" in
+      pending|partial) pending_tokens+=("github=${RECORD_GITHUB_NONSENSITIVE_STATUS}") ;;
+    esac
+    case "${RECORD_DRIVE_SENSITIVE_STATUS:-missing}" in
+      pending|partial) pending_tokens+=("drive=${RECORD_DRIVE_SENSITIVE_STATUS}") ;;
+    esac
+  done < <(known_snapshot_ids_for_scope "$scope")
+
+  load_scope_state "$scope"
+  SCOPE_LAST_SNAPSHOT_ID="$last_snapshot"
+  SCOPE_LAST_RESTORABLE_SNAPSHOT_ID="$last_restorable"
+  if [ -n "$preserved_confirmed" ] && [ -f "$(catalog_record_file "$scope" "$preserved_confirmed")" ]; then
+    SCOPE_CURRENT_CONFIRMED_SNAPSHOT_ID="$preserved_confirmed"
+  else
+    SCOPE_CURRENT_CONFIRMED_SNAPSHOT_ID=""
+  fi
+  if [ -n "$preserved_deployed" ] && [ -f "$(catalog_record_file "$scope" "$preserved_deployed")" ]; then
+    SCOPE_CURRENT_DEPLOYED_SNAPSHOT_ID="$preserved_deployed"
+  else
+    SCOPE_CURRENT_DEPLOYED_SNAPSHOT_ID=""
+  fi
+  if [ -n "$preserved_prechange" ] && [ -f "$(catalog_record_file "$scope" "$preserved_prechange")" ]; then
+    SCOPE_PRECHANGE_SNAPSHOT_ID="$preserved_prechange"
+  else
+    SCOPE_PRECHANGE_SNAPSHOT_ID=""
+    SCOPE_PRECHANGE_MODE=""
+  fi
+  if [ -n "$SCOPE_CURRENT_DEPLOYED_SNAPSHOT_ID" ]; then
+    SCOPE_MODE="${preserved_mode:-test}"
+  else
+    SCOPE_MODE="live"
+  fi
+  if [ "${#pending_tokens[@]}" -gt 0 ]; then
+    SCOPE_PENDING_UPLOADS="$(printf '%s\n' "${pending_tokens[@]}" | awk '!seen[$0]++' | paste -sd' ' -)"
+  else
+    SCOPE_PENDING_UPLOADS=""
+  fi
+  save_scope_state "$scope"
+
+  mark_scope_snapshot_flags "$scope" "$SCOPE_LAST_SNAPSHOT_ID" "last_snapshot" "yes"
+  mark_scope_snapshot_flags "$scope" "$SCOPE_LAST_RESTORABLE_SNAPSHOT_ID" "last_restorable" "yes"
+  mark_scope_snapshot_flags "$scope" "$SCOPE_CURRENT_CONFIRMED_SNAPSHOT_ID" "confirmed" "yes"
+  mark_scope_snapshot_flags "$scope" "$SCOPE_CURRENT_DEPLOYED_SNAPSHOT_ID" "deployed" "yes"
+  if [ "$SCOPE_MODE" = "live" ] && [ -n "$SCOPE_LAST_SNAPSHOT_ID" ]; then
+    mark_scope_snapshot_flags "$scope" "$SCOPE_LAST_SNAPSHOT_ID" "live_reference" "yes"
+  else
+    mark_scope_snapshot_flags "$scope" "" "live_reference" "yes"
+  fi
+}
+
+sync_catalog_scope_from_sources() {
+  local scope="$1"
+  local snapshot_id manifest created_at kind sensitivity label notes
+  local local_ns gh_ns local_s drive_s
+
+  while read -r snapshot_id; do
+    [ -n "$snapshot_id" ] || continue
+    load_record "$scope" "$snapshot_id"
+
+    manifest=""
+    created_at="${RECORD_CREATED_AT:-}"
+    kind="${RECORD_KIND:-}"
+    sensitivity="${RECORD_SENSITIVITY:-}"
+    label="${RECORD_LABEL:-}"
+    notes="${RECORD_NOTES:-}"
+    drive_s="${RECORD_DRIVE_SENSITIVE_STATUS:-missing}"
+    if drive_remote_has_snapshot "$scope" "$snapshot_id"; then
+      drive_s="ok"
+    fi
+
+    if [ "$scope" = "openclaw-global" ]; then
+      local_s="$(snapshot_sources_for_openclaw "$snapshot_id")"
+      local_ns="no_aplica"
+      gh_ns="no_aplica"
+
+      if [ "$local_s" = "yes" ]; then
+        manifest="$LOCAL_ROOT/openclaw/$snapshot_id/manifest.txt"
+      fi
+      [ -n "$created_at" ] || created_at="$(manifest_value "$manifest" "created_at" || true)"
+      [ -n "$created_at" ] || created_at="$(snapshot_id_to_iso "$snapshot_id")"
+      [ -n "$kind" ] || kind="$(manifest_value "$manifest" "kind" || true)"
+      [ -n "$kind" ] || kind="openclaw-global"
+      [ -n "$sensitivity" ] || sensitivity="sensitive"
+      [ -n "$label" ] || label="backup openclaw/global"
+      [ -n "$notes" ] || notes=""
+
+      if [ "$local_s" = "yes" ] || [ "$drive_s" = "ok" ] || [ "$drive_s" = "pending" ] || [ "$drive_s" = "partial" ]; then
+        RECORD_SCOPE_ID="$scope"
+        RECORD_SCOPE_TYPE="openclaw-global"
+        RECORD_SNAPSHOT_ID="$snapshot_id"
+        RECORD_CREATED_AT="$created_at"
+        RECORD_KIND="$kind"
+        RECORD_SENSITIVITY="$sensitivity"
+        RECORD_LABEL="$label"
+        RECORD_NOTES="$notes"
+        RECORD_LOCAL_NONSENSITIVE_STATUS="$local_ns"
+        RECORD_GITHUB_NONSENSITIVE_STATUS="$gh_ns"
+        RECORD_LOCAL_SENSITIVE_STATUS="$([ "$local_s" = "yes" ] && printf ok || printf missing)"
+        RECORD_DRIVE_SENSITIVE_STATUS="$drive_s"
+        RECORD_MANIFEST_PATH="$manifest"
+        save_record "$scope" "$snapshot_id"
+      fi
+    else
+      local agent_id="${scope#agent/}"
+      IFS='|' read -r local_ns gh_ns local_s <<<"$(snapshot_sources_for_agent "$snapshot_id" "$agent_id")"
+      manifest=""
+      if [ "$local_s" = "yes" ]; then
+        manifest="$LOCAL_ROOT/sensitive/$agent_id/$snapshot_id/manifest.txt"
+      elif [ "$local_ns" = "yes" ]; then
+        manifest="$LOCAL_ROOT/nonsensitive/$snapshot_id/manifest.txt"
+      elif [ "$gh_ns" = "yes" ]; then
+        manifest="$GITHUB_MIRROR/snapshots/$snapshot_id/manifest.txt"
+      fi
+
+      [ -n "$created_at" ] || created_at="$(manifest_value "$manifest" "created_at" || true)"
+      [ -n "$created_at" ] || created_at="$(snapshot_id_to_iso "$snapshot_id")"
+      [ -n "$kind" ] || kind="$(manifest_value "$manifest" "kind" || true)"
+      if [ -z "$kind" ]; then
+        if [[ "$snapshot_id" == *_prechange ]]; then
+          kind="prechange"
+        elif [ "$local_s" = "yes" ] && { [ "$local_ns" = "yes" ] || [ "$gh_ns" = "yes" ]; }; then
+          kind="agent-complete"
+        elif [ "$local_s" = "yes" ]; then
+          kind="agent-sensitive"
+        else
+          kind="agent-nonsensitive"
+        fi
+      fi
+      if [ -z "$sensitivity" ]; then
+        if [ "$local_s" = "yes" ] && { [ "$local_ns" = "yes" ] || [ "$gh_ns" = "yes" ]; }; then
+          sensitivity="complete"
+        elif [ "$local_s" = "yes" ]; then
+          sensitivity="sensitive"
+        else
+          sensitivity="nonsensitive"
+        fi
+      fi
+      [ -n "$label" ] || label="$kind"
+      [ -n "$notes" ] || notes=""
+
+      if [ "$local_ns" = "yes" ] || [ "$gh_ns" = "yes" ] || [ "$local_s" = "yes" ] || [ "$drive_s" = "ok" ] || [ "$drive_s" = "pending" ] || [ "$drive_s" = "partial" ]; then
+        RECORD_SCOPE_ID="$scope"
+        RECORD_SCOPE_TYPE="agent"
+        RECORD_SNAPSHOT_ID="$snapshot_id"
+        RECORD_CREATED_AT="$created_at"
+        RECORD_KIND="$kind"
+        RECORD_SENSITIVITY="$sensitivity"
+        RECORD_LABEL="$label"
+        RECORD_NOTES="$notes"
+        RECORD_LOCAL_NONSENSITIVE_STATUS="$([ "$local_ns" = "yes" ] && printf ok || printf missing)"
+        if [ "$gh_ns" = "yes" ]; then
+          RECORD_GITHUB_NONSENSITIVE_STATUS="ok"
+        elif [ "${RECORD_GITHUB_NONSENSITIVE_STATUS:-missing}" = "pending" ] || [ "${RECORD_GITHUB_NONSENSITIVE_STATUS:-missing}" = "partial" ]; then
+          :
+        else
+          RECORD_GITHUB_NONSENSITIVE_STATUS="missing"
+        fi
+        RECORD_LOCAL_SENSITIVE_STATUS="$([ "$local_s" = "yes" ] && printf ok || printf missing)"
+        RECORD_DRIVE_SENSITIVE_STATUS="$drive_s"
+        if [[ "$snapshot_id" == *_prechange ]] || [[ "$kind" == prechange* ]]; then
+          RECORD_IS_PRECHANGE_SAFEGUARD="yes"
+        fi
+        RECORD_MANIFEST_PATH="$manifest"
+        save_record "$scope" "$snapshot_id"
+      fi
+    fi
+  done < <(known_snapshot_ids_for_scope "$scope")
+
+  rebuild_scope_state_from_catalog "$scope"
+}
+
+sync_catalog_from_sources() {
+  sync_catalog_scope_from_sources "openclaw-global"
+  local agent_id
+  for agent_id in $(list_agent_ids); do
+    sync_catalog_scope_from_sources "agent/$agent_id"
+  done
+}
+
+github_status() {
+  load_config
+  if [ -z "$CONFIG_GITHUB_REPO" ]; then
+    printf 'no_configurado\n'
+  elif [ -z "${CUSTODIO_GITHUB_TOKEN:-}" ]; then
+    printf 'configurado_no_validado\n'
+  else
+    local auth_repo
+    auth_repo="$(printf '%s' "$CONFIG_GITHUB_REPO" | sed "s#https://#https://x-access-token:${CUSTODIO_GITHUB_TOKEN}@#")"
+    if git ls-remote "$auth_repo" >/dev/null 2>&1; then
+      printf 'configurado_y_validado\n'
+    else
+      printf 'configurado_con_error\n'
+    fi
+  fi
+}
+
+rclone_bin() {
+  if [ -x "$RCLONE_BIN" ]; then
+    printf '%s\n' "$RCLONE_BIN"
+    return 0
+  fi
+  if command -v rclone >/dev/null 2>&1; then
+    command -v rclone
+    return 0
+  fi
+  return 1
+}
+
+drive_status() {
+  load_config
+  if [ -z "$CONFIG_DRIVE_TARGET" ]; then
+    printf 'no_configurado\n'
+    return 0
+  fi
+  if [ -z "${RCLONE_CONFIG_CUSTODIO_DRIVE_TYPE:-}" ] || [ -z "${RCLONE_CONFIG_CUSTODIO_DRIVE_TOKEN:-}" ]; then
+    printf 'configurado_no_validado\n'
+    return 0
+  fi
+  local rc
+  rc="$(rclone_bin || true)"
+  if [ -z "$rc" ]; then
+    printf 'configurado_con_error\n'
+    return 0
+  fi
+  if "$rc" lsd "${CONFIG_DRIVE_TARGET%/}" >/dev/null 2>&1; then
+    printf 'configurado_y_validado\n'
+  else
+    printf 'configurado_con_error\n'
+  fi
+}
+
+github_branch() {
+  printf '%s\n' "${CUSTODIO_GITHUB_BRANCH:-$GITHUB_BRANCH_DEFAULT}"
+}
+
+github_repo_parts() {
+  local repo_url="${CONFIG_GITHUB_REPO:-${CUSTODIO_GITHUB_REPO:-}}"
+  repo_url="${repo_url%.git}"
+  if [[ "$repo_url" =~ ^https://github\.com/([^/]+)/([^/]+)$ ]]; then
+    printf '%s\n%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  else
+    return 1
+  fi
+}
+
+github_api_json() {
+  local api_path="$1"
+  local owner repo
+  mapfile -t _repo_parts < <(github_repo_parts)
+  owner="${_repo_parts[0]:-}"
+  repo="${_repo_parts[1]:-}"
+  [ -n "$owner" ] && [ -n "$repo" ] || return 1
+  curl -fsSL \
+    -H "Authorization: Bearer ${CUSTODIO_GITHUB_TOKEN:-}" \
+    -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$owner/$repo/$api_path"
+}
+
+github_authed_repo() {
+  load_config
+  [ -n "$CONFIG_GITHUB_REPO" ] || return 1
+  if [ -n "${CUSTODIO_GITHUB_TOKEN:-}" ]; then
+    printf '%s\n' "$(printf '%s' "$CONFIG_GITHUB_REPO" | sed "s#https://#https://x-access-token:${CUSTODIO_GITHUB_TOKEN}@#")"
+  else
+    printf '%s\n' "$CONFIG_GITHUB_REPO"
+  fi
+}
+
+sync_github_mirror() {
+  [ "$(github_status)" = "configurado_y_validado" ] || return 1
+  local auth_repo branch
+  auth_repo="$(github_authed_repo)" || return 1
+  branch="$(github_branch)"
+  if ! git ls-remote --exit-code --heads "$auth_repo" "$branch" >/dev/null 2>&1; then
+    rm -rf "$GITHUB_MIRROR"
+    mkdir -p "$GITHUB_MIRROR/snapshots"
+    return 0
+  fi
+  rm -rf "$GITHUB_MIRROR"
+  git clone --depth 1 --branch "$branch" "$auth_repo" "$GITHUB_MIRROR" >/dev/null 2>&1 || return 1
+}
+
+purge_github_remote_backups() {
+  [ "$(github_status)" = "configurado_y_validado" ] || return 1
+  local auth_repo branch tmpdir changed="no" tracked_count
+  auth_repo="$(github_authed_repo)" || return 1
+  branch="$(github_branch)"
+  tmpdir="$(mktemp -d)"
+  git clone --depth 1 --branch "$branch" "$auth_repo" "$tmpdir" >/dev/null 2>&1 || {
+    rm -rf "$tmpdir"
+    return 1
+  }
+  (
+    cd "$tmpdir"
+    tracked_count="$(git ls-files | wc -l | tr -d ' ')"
+    if [ "${tracked_count:-0}" -gt 0 ]; then
+      git ls-files -z | xargs -0 git rm -f -r -- >/dev/null 2>&1 || true
+    fi
+    if ! git diff --cached --quiet; then
+      git -c user.name='Custodio' -c user.email='custodio@local' commit -m 'Purge remote backups from wizard' >/dev/null 2>&1
+      git push origin HEAD:"$branch" >/dev/null 2>&1
+      changed="yes"
+    fi
+    printf '%s\n' "$changed" >"$tmpdir/.purge-result"
+  )
+  changed="$(cat "$tmpdir/.purge-result" 2>/dev/null || printf 'no')"
+  rm -rf "$tmpdir"
+  printf '%s\n' "$changed"
+}
+
+purge_drive_remote_backups() {
+  [ "$(drive_status)" = "configurado_y_validado" ] || return 1
+  local rc remote_root
+  rc="$(rclone_bin)" || return 1
+  remote_root="${CONFIG_DRIVE_TARGET%/}"
+  "$rc" delete "$remote_root" >/dev/null 2>&1 || return 1
+  "$rc" rmdirs "$remote_root" --leave-root >/dev/null 2>&1 || return 1
+  printf '%s\n' "yes"
+}
+
+refresh_remote_catalog_state() {
+  if [ "$(github_status)" = "configurado_y_validado" ]; then
+    discover_github_remote_metadata >/dev/null 2>&1 || true
+  else
+    rm -rf "$REMOTE_GITHUB_DIR"
+    mkdir -p "$REMOTE_GITHUB_DIR"
+  fi
+
+  if [ "$(drive_status)" = "configurado_y_validado" ]; then
+    discover_drive_remote_metadata >/dev/null 2>&1 || true
+  else
+    rm -rf "$REMOTE_DRIVE_DIR"
+    mkdir -p "$REMOTE_DRIVE_DIR"
+  fi
+
+  sync_catalog_from_sources
+}
+
+write_remote_meta_file() {
+  local file="$1"
+  shift
+  mkdir -p "$(dirname "$file")"
+  {
+    while [ "$#" -gt 0 ]; do
+      printf '%s\n' "$1"
+      shift
+    done
+  } >"$file"
+}
+
+discover_github_remote_metadata() {
+  rm -rf "$REMOTE_GITHUB_DIR"
+  mkdir -p "$REMOTE_GITHUB_DIR"
+  [ "$(github_status)" = "configurado_y_validado" ] || return 0
+
+  local snapshot_ids count=0 snapshot_id workspaces_csv
+  sync_github_mirror || return 1
+  mapfile -t snapshot_ids < <(find "$GITHUB_MIRROR/snapshots" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort)
+  for snapshot_id in "${snapshot_ids[@]}"; do
+    [ -n "$snapshot_id" ] || continue
+    snapshot_id_in_discovery_window "$snapshot_id" || continue
+    workspaces_csv="$(
+      find "$GITHUB_MIRROR/snapshots/$snapshot_id" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null \
+        | sort \
+        | paste -sd, -
+    )"
+    save_github_remote_snapshot_meta "$snapshot_id" "$workspaces_csv"
+    count=$((count + 1))
+  done
+  printf '%s\n' "$count"
+}
+
+discover_drive_remote_scope_metadata() {
+  local scope="$1"
+  local remote_path count=0 snapshot_id rc
+  rc="$(rclone_bin)" || return 1
+  rm -rf "$(drive_remote_scope_dir "$scope")"
+  mkdir -p "$(drive_remote_scope_dir "$scope")"
+  case "$scope" in
+    openclaw-global) remote_path="${CONFIG_DRIVE_TARGET%/}/openclaw" ;;
+    agent/*) remote_path="${CONFIG_DRIVE_TARGET%/}/${scope#agent/}" ;;
+    *) return 0 ;;
+  esac
+  while read -r snapshot_id; do
+    snapshot_id="${snapshot_id%/}"
+    [ -n "$snapshot_id" ] || continue
+    snapshot_id_in_discovery_window "$snapshot_id" || continue
+    write_remote_meta_file "$(drive_remote_meta_file "$scope" "$snapshot_id")" \
+      "DRIVE_REMOTE_SCOPE=$scope" \
+      "DRIVE_REMOTE_SNAPSHOT_ID=$snapshot_id"
+    count=$((count + 1))
+  done < <("$rc" lsf "$remote_path" --dirs-only 2>/dev/null || true)
+  printf '%s\n' "$count"
+}
+
+discover_drive_remote_metadata() {
+  rm -rf "$REMOTE_DRIVE_DIR"
+  mkdir -p "$REMOTE_DRIVE_DIR"
+  [ "$(drive_status)" = "configurado_y_validado" ] || return 0
+  local total=0 count agent_id
+  count="$(discover_drive_remote_scope_metadata "openclaw-global" || printf '0')"
+  total=$((total + count))
+  for agent_id in $(list_agent_ids); do
+    count="$(discover_drive_remote_scope_metadata "agent/$agent_id" || printf '0')"
+    total=$((total + count))
+  done
+  printf '%s\n' "$total"
+}
+
+github_download_snapshot() {
+  local snapshot_id="$1"
+  local requested_workspace="${2:-}"
+  local target_dir="$LOCAL_ROOT/nonsensitive/$snapshot_id"
+  if [ -n "$requested_workspace" ] && [ -f "$target_dir/manifest.txt" ] && [ -d "$target_dir/$requested_workspace" ]; then
+    return 0
+  fi
+  run_engine fetch github "$snapshot_id" >/dev/null 2>&1 || return 1
+  [ -z "$requested_workspace" ] || [ -d "$target_dir/$requested_workspace" ]
+}
+
+loading_stage() {
+  local name="$1"
+  local result="$2"
+  local detail="${3:-}"
+  local color='36'
+  case "$result" in
+    ok) color='32;1' ;;
+    omitido) color='2' ;;
+    error) color='31;1' ;;
+    trabajando) color='36;1' ;;
+  esac
+  printf '%s %s' "$(color_text "$color" "•")" "$name" >&2
+  [ -n "$result" ] && printf ' %s' "$(color_text "$color" "[$result]")" >&2
+  [ -n "$detail" ] && printf ' %s' "$detail" >&2
+  printf '\n' >&2
+}
+
+loading_stage_live() {
+  local name="$1"
+  local detail="${2:-}"
+  local pid="$3"
+  local progress_file="${4:-}"
+  local spinner='|/-\'
+  local i=0 frame extra
+  while kill -0 "$pid" 2>/dev/null; do
+    frame="${spinner:$((i % 4)):1}"
+    extra=""
+    if [ -n "$progress_file" ] && [ -f "$progress_file" ]; then
+      extra="$(tail -n 1 "$progress_file" 2>/dev/null || true)"
+    fi
+    printf '\r' >&2
+    printf '%s %s %s %s' \
+      "$(color_text '36;1' '•')" \
+      "$name" \
+      "$(color_text '36;1' '[trabajando]')" \
+      "$detail  $(color_text '36;1' "$frame")" >&2
+    if [ -n "$extra" ]; then
+      printf ' %s' "$extra" >&2
+    fi
+    sleep 0.12
+    i=$((i + 1))
+  done
+  printf '\r' >&2
+  printf '%*s\r' "${COLUMNS:-120}" '' >&2
+}
+
+run_stage_command() {
+  local stage_name="$1"
+  local detail="$2"
+  local fn_name="$3"
+  local out_file err_file progress_file rc output
+  RUN_STAGE_OUTPUT=""
+  out_file="$(mktemp)"
+  err_file="$(mktemp)"
+  progress_file="$(mktemp)"
+  (
+    export CUSTODIO_PROGRESS_FILE="$progress_file"
+    "$fn_name"
+  ) >"$out_file" 2>"$err_file" &
+  local bg_pid=$!
+  loading_stage_live "$stage_name" "$detail" "$bg_pid" "$progress_file"
+  wait "$bg_pid"
+  rc=$?
+  output="$(tr -d '\r' <"$out_file" | tail -n 1)"
+  rm -f "$out_file" "$err_file" "$progress_file"
+  [ "$rc" -eq 0 ] || return "$rc"
+  RUN_STAGE_OUTPUT="$output"
+  return 0
+}
+
+count_local_snapshot_ids() {
+  {
+    find "$LOCAL_ROOT/nonsensitive" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null || true
+    find "$LOCAL_ROOT/openclaw" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null || true
+    find "$LOCAL_ROOT/sensitive" -mindepth 2 -maxdepth 2 -type d -printf '%f\n' 2>/dev/null || true
+  } | awk 'NF {print $0}' | sort -u | wc -l | tr -d ' '
+}
+
+sync_progress_write() {
+  [ -n "${CUSTODIO_PROGRESS_FILE:-}" ] || return 0
+  printf '%s\n' "$1" >"$CUSTODIO_PROGRESS_FILE"
+}
+
+sync_queue_item_label() {
+  local op="$1" scope="$2" snapshot_id="$3"
+  local scope_label
+  case "$scope" in
+    openclaw-global) scope_label="OpenClaw" ;;
+    agent/*) scope_label="${scope#agent/}" ;;
+    *) scope_label="$scope" ;;
+  esac
+  case "$op" in
+    push_github) printf 'subir GitHub %s %s' "$scope_label" "$snapshot_id" ;;
+    fetch_github) printf 'bajar GitHub %s %s' "$scope_label" "$snapshot_id" ;;
+    push_drive) printf 'subir Drive %s %s' "$scope_label" "$snapshot_id" ;;
+    fetch_drive) printf 'bajar Drive %s %s' "$scope_label" "$snapshot_id" ;;
+    *) printf '%s %s %s' "$op" "$scope_label" "$snapshot_id" ;;
+  esac
+}
+
+append_sync_queue_scope() {
+  local scope="$1" queue_file="$2"
+  local snapshot_id
+  while read -r snapshot_id; do
+    [ -n "$snapshot_id" ] || continue
+    snapshot_id_in_discovery_window "$snapshot_id" || continue
+    load_record "$scope" "$snapshot_id"
+    if [ "$scope" = "openclaw-global" ]; then
+      if [ -f "$(openclaw_sensitive_snapshot_path "$snapshot_id")" ] && ! drive_remote_has_snapshot "$scope" "$snapshot_id" && [ "$(drive_status)" = "configurado_y_validado" ]; then
+        printf 'push_drive|%s|%s\n' "$scope" "$snapshot_id" >>"$queue_file"
+      elif drive_remote_has_snapshot "$scope" "$snapshot_id" && [ ! -f "$(openclaw_sensitive_snapshot_path "$snapshot_id")" ] && [ "$(drive_status)" = "configurado_y_validado" ]; then
+        printf 'fetch_drive|%s|%s\n' "$scope" "$snapshot_id" >>"$queue_file"
+      fi
+    else
+      local agent_id="${scope#agent/}"
+      if [ -d "$(local_workspace_snapshot_path "$snapshot_id" "$agent_id")" ] && ! github_remote_has_agent_snapshot "$snapshot_id" "$agent_id" && [ "$(github_status)" = "configurado_y_validado" ]; then
+        printf 'push_github|%s|%s\n' "$scope" "$snapshot_id" >>"$queue_file"
+      elif github_remote_has_agent_snapshot "$snapshot_id" "$agent_id" && [ ! -d "$(local_workspace_snapshot_path "$snapshot_id" "$agent_id")" ] && [ "$(github_status)" = "configurado_y_validado" ]; then
+        printf 'fetch_github|%s|%s\n' "$scope" "$snapshot_id" >>"$queue_file"
+      fi
+
+      if { [ -f "$(agent_sensitive_snapshot_path "$agent_id" "$snapshot_id")" ] || [ -f "$(agent_env_bundle_path "$agent_id" "$snapshot_id")" ]; } && ! drive_remote_has_snapshot "$scope" "$snapshot_id" && [ "$(drive_status)" = "configurado_y_validado" ]; then
+        printf 'push_drive|%s|%s\n' "$scope" "$snapshot_id" >>"$queue_file"
+      elif drive_remote_has_snapshot "$scope" "$snapshot_id" && [ ! -f "$(agent_sensitive_snapshot_path "$agent_id" "$snapshot_id")" ] && [ ! -f "$(agent_env_bundle_path "$agent_id" "$snapshot_id")" ] && [ "$(drive_status)" = "configurado_y_validado" ]; then
+        printf 'fetch_drive|%s|%s\n' "$scope" "$snapshot_id" >>"$queue_file"
+      fi
+    fi
+  done < <(list_scope_snapshots "$scope")
+}
+
+build_sync_queue_recent_window() {
+  local queue_file="$1"
+  : >"$queue_file"
+  append_sync_queue_scope "openclaw-global" "$queue_file"
+  local agent_id
+  for agent_id in $(list_agent_ids); do
+    append_sync_queue_scope "agent/$agent_id" "$queue_file"
+  done
+}
+
+sync_queue_counts() {
+  local queue_file="$1"
+  local total uploads downloads
+  total="$(awk 'NF {c++} END {print c+0}' "$queue_file")"
+  uploads="$(awk -F'|' '$1 ~ /^push_/ {c++} END {print c+0}' "$queue_file")"
+  downloads="$(awk -F'|' '$1 ~ /^fetch_/ {c++} END {print c+0}' "$queue_file")"
+  printf '%s|%s|%s\n' "$total" "$uploads" "$downloads"
+}
+
+sync_progress_snapshot() {
+  local done_count="$1" total_count="$2" uploads_done="$3" downloads_done="$4" pending_count="$5" uploads_total="$6" downloads_total="$7" current_item="${8:-}"
+  local pct=100
+  if [ "$total_count" -gt 0 ]; then
+    pct=$(( done_count * 100 / total_count ))
+  fi
+  printf '(%s/%s %s%%, subidos %s/%s, descargados %s/%s, pendientes %s' \
+    "$done_count" "$total_count" "$pct" "$uploads_done" "$uploads_total" "$downloads_done" "$downloads_total" "$pending_count"
+  if [ -n "$current_item" ]; then
+    printf ', actual: %s' "$current_item"
+  fi
+  printf ')'
+}
+
+process_sync_queue() {
+  local queue_file="$1"
+  local op scope snapshot_id agent_id item_label
+  local uploads=0 downloads=0 pending=0
+  local done_count="${SYNC_DONE_COUNT:-0}" total_count="${SYNC_TOTAL_COUNT:-0}" uploads_total="${SYNC_UPLOADS_TOTAL:-0}" downloads_total="${SYNC_DOWNLOADS_TOTAL:-0}"
+  while IFS='|' read -r op scope snapshot_id; do
+    [ -n "$op" ] || continue
+    item_label="$(sync_queue_item_label "$op" "$scope" "$snapshot_id")"
+    case "$op" in
+      push_github)
+        if run_engine push github "$snapshot_id" >/dev/null 2>&1; then
+          save_github_remote_snapshot_meta_from_local "$snapshot_id"
+          uploads=$((uploads + 1))
+        else
+          pending=$((pending + 1))
+        fi
+        ;;
+      fetch_github)
+        agent_id="${scope#agent/}"
+        if github_download_snapshot "$snapshot_id" "$( [ "$agent_id" = "main" ] && printf 'workspace' || printf 'workspace-%s' "$agent_id" )" >/dev/null 2>&1; then
+          downloads=$((downloads + 1))
+        else
+          pending=$((pending + 1))
+        fi
+        ;;
+      push_drive)
+        if [ "$scope" = "openclaw-global" ]; then
+          if run_engine push drive openclaw "$snapshot_id" >/dev/null 2>&1; then
+            save_drive_remote_snapshot_meta "$scope" "$snapshot_id"
+            uploads=$((uploads + 1))
+          else
+            pending=$((pending + 1))
+          fi
+        else
+          agent_id="${scope#agent/}"
+          if run_engine push drive "$agent_id" "$snapshot_id" >/dev/null 2>&1; then
+            save_drive_remote_snapshot_meta "$scope" "$snapshot_id"
+            uploads=$((uploads + 1))
+          else
+            pending=$((pending + 1))
+          fi
+        fi
+        ;;
+      fetch_drive)
+        if [ "$scope" = "openclaw-global" ]; then
+          if run_engine fetch drive openclaw "$snapshot_id" >/dev/null 2>&1; then
+            downloads=$((downloads + 1))
+          else
+            pending=$((pending + 1))
+          fi
+        else
+          agent_id="${scope#agent/}"
+          if run_engine fetch drive "$agent_id" "$snapshot_id" >/dev/null 2>&1; then
+            downloads=$((downloads + 1))
+          else
+            pending=$((pending + 1))
+          fi
+        fi
+        ;;
+    esac
+    done_count=$((done_count + 1))
+    sync_progress_write "$(sync_progress_snapshot "$done_count" "$total_count" "$uploads" "$downloads" "$pending" "$uploads_total" "$downloads_total" "$item_label")"
+  done <"$queue_file"
+  SYNC_DONE_COUNT="$done_count"
+  printf '%s|%s|%s\n' "$uploads" "$downloads" "$pending"
+}
+
+sync_incremental_recent_window() {
+  local uploads=0 downloads=0 pending=0 res u d p total_ops uploads_total downloads_total queue_file
+  queue_file="$(mktemp)"
+  build_sync_queue_recent_window "$queue_file"
+  res="$(sync_queue_counts "$queue_file")"
+  IFS='|' read -r total_ops uploads_total downloads_total <<<"$res"
+  if [ "$total_ops" -eq 0 ]; then
+    sync_progress_write '(0/0 100%, sin acciones pendientes)'
+    rm -f "$queue_file"
+    printf '0|0|0\n'
+    return 0
+  fi
+  export SYNC_TOTAL_COUNT="$total_ops" SYNC_UPLOADS_TOTAL="$uploads_total" SYNC_DOWNLOADS_TOTAL="$downloads_total"
+  SYNC_DONE_COUNT=0
+  sync_progress_write "$(sync_progress_snapshot 0 "$total_ops" 0 0 0 "$uploads_total" "$downloads_total")"
+  res="$(process_sync_queue "$queue_file")"
+  IFS='|' read -r uploads downloads pending <<<"$res"
+  sync_progress_write "$(sync_progress_snapshot "$total_ops" "$total_ops" "$uploads" "$downloads" "$pending" "$uploads_total" "$downloads_total")"
+  rm -f "$queue_file"
+  printf '%s|%s|%s\n' "$uploads" "$downloads" "$pending"
+}
+
+passphrase_status() {
+  if [ -n "${CUSTODIO_BACKUP_PASSPHRASE:-}" ]; then
+    printf 'configurado_y_validado\n'
+  else
+    printf 'no_configurado\n'
+  fi
+}
+
+integration_summary() {
+  printf 'GitHub: %s\n' "$(pretty_integration_status "$(github_status)")"
+  printf 'Drive: %s\n' "$(pretty_integration_status "$(drive_status)")"
+  printf 'Cifrado/passphrase: %s\n' "$(pretty_integration_status "$(passphrase_status)")"
+}
+
+print_help() {
+  header "Custodio > Ayuda rapida"
+  section "Entrada principal"
+  print_kv "Comando" "custodio wizard"
+
+  section "Accesos rapidos"
+  printf '  • custodio status\n'
+  printf '  • custodio drive\n'
+  printf '  • custodio drive-vars\n'
+  printf '  • custodio drive-check\n'
+
+  section "Que hace cada backend"
+  print_kv "GitHub" "capa no sensible y evolutiva"
+  print_kv "Drive" "capa sensible cifrada"
+  print_kv "Local" "todas las capas generadas y salvaguardas de trabajo"
+
+  section "Conceptos clave"
+  print_kv "Estado actual vivo" "lo que estas usando ahora mismo"
+  print_kv "Ultimo backup" "ultima copia creada"
+  print_kv "Ultima version restaurable" "la mas nueva recuperable"
+  print_kv "Version confirmada" "referencia estable marcada manualmente"
+  print_kv "Pre-cambio" "salvaguarda local antes de sobrescribir un ambito vivo"
+
+  section "Operaciones disponibles"
+  printf '  • configurar GitHub, Drive, passphrase, retencion y frecuencia\n'
+  printf '  • ajustar reglas no sensibles\n'
+  printf '  • ejecutar backups generales, por agente y por capa\n'
+  printf '  • navegar catalogos y versiones\n'
+  printf '  • restaurar OpenClaw o agentes\n'
+  printf '  • revisar pendientes y errores\n'
+
+  section "Navegacion"
+  printf '  • flechas y Enter cuando la terminal soporte modo interactivo\n'
+  printf '  • modo numerico como fallback si la terminal no lo soporta\n'
+  printf '  • CUSTODIO_COLOR=always para forzar color si el entorno no lo detecta\n'
+}
+
+show_status_general() {
+  load_config
+  header "Custodio > Estado general"
+  section "Integraciones"
+  print_kv "GitHub" "$(pretty_integration_status "$(github_status)")"
+  print_kv "Drive" "$(pretty_integration_status "$(drive_status)")"
+  print_kv "Cifrado / passphrase" "$(pretty_integration_status "$(passphrase_status)")"
+  section "Politica activa"
+  print_kv "Frecuencia" "diaria a las $CONFIG_CRON_TIME ($CONFIG_TIMEZONE)"
+  print_kv "Retencion local sensible" "$CONFIG_RETENTION_LOCAL_SENSITIVE dias"
+  print_kv "Retencion local no sensible" "$CONFIG_RETENTION_LOCAL_NONSENSITIVE dias"
+  print_kv "Retencion Drive sensible" "$CONFIG_RETENTION_DRIVE_SENSITIVE"
+  print_kv "Retencion GitHub no sensible" "$CONFIG_RETENTION_GITHUB_NONSENSITIVE"
+  section "OpenClaw global"
+  print_scope_status_block "openclaw-global"
+  section "Agentes"
+  local agent_id
+  for agent_id in $(list_agent_ids); do
+    print_scope_status_block "agent/$agent_id"
+    printf '\n'
+  done
+}
+
+configure_github_menu() {
+  load_config
+  while true; do
+    header "Custodio > Configuracion > GitHub"
+    printf 'Repo actual: %s\n' "${CONFIG_GITHUB_REPO:-no configurado}"
+    printf 'Estado actual: %s\n' "$(github_status)"
+    choice="$(menu_select "Acciones GitHub" \
+      "Validar acceso" \
+      "Cambiar repo autorizado" \
+      "Borrar todo el contenido remoto" \
+      "Ver variables necesarias" \
+      "Volver")" || return 0
+    case "$choice" in
+      1)
+        printf 'Estado: %s\n' "$(github_status)"
+        press_enter
+        ;;
+      2)
+        input_screen "Custodio > Configuracion > GitHub > Cambiar repositorio" "Nuevo repo HTTPS" "${CONFIG_GITHUB_REPO:-no configurado}"
+        read -r new_repo
+        [ -z "$new_repo" ] && continue
+        header "Custodio > Configuracion > GitHub > Confirmar"
+        printf 'Repo anterior: %s\n' "${CONFIG_GITHUB_REPO:-no configurado}"
+        printf 'Repo nuevo: %s\n' "$new_repo"
+        if confirm "Guardar cambio de repositorio"; then
+          CONFIG_GITHUB_REPO="$new_repo"
+          save_config
+          log "Repo GitHub actualizado"
+        fi
+        ;;
+      3)
+        header "Custodio > Configuracion > GitHub > Borrar todo el contenido remoto"
+        printf '%s\n' "$(color_text '33' 'Se eliminara todo el contenido trackeado del repo remoto configurado.')"
+        printf 'Repo objetivo: %s\n' "${CONFIG_GITHUB_REPO:-no configurado}"
+        if confirm "Borrar todo el contenido remoto en GitHub"; then
+          purge_github_remote_backups || {
+            printf 'No se pudo purgar GitHub.\n'
+            press_enter
+            continue
+          }
+          rm -rf "$GITHUB_MIRROR" "$REMOTE_GITHUB_DIR"
+          mkdir -p "$REMOTE_GITHUB_DIR"
+          refresh_remote_catalog_state
+          printf 'GitHub purgado. El contenido remoto fue eliminado.\n'
+        fi
+        press_enter
+        ;;
+      4)
+        cat <<'EOF'
+Variables Docker necesarias:
+- CUSTODIO_GITHUB_REPO=https://github.com/USUARIO/REPO.git
+- CUSTODIO_GITHUB_TOKEN=<token fine-grained>
+EOF
+        press_enter
+        ;;
+      5) return 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+configure_drive_menu() {
+  load_config
+  while true; do
+    header "Custodio > Configuracion > Drive"
+    printf 'Target actual: %s\n' "${CONFIG_DRIVE_TARGET:-no configurado}"
+    printf 'Estado actual: %s\n' "$(drive_status)"
+    choice="$(menu_select "Acciones Drive" \
+      "Ver guia de autorizacion" \
+      "Cambiar target de Drive" \
+      "Validar acceso" \
+      "Borrar todo el contenido remoto" \
+      "Ver variables necesarias" \
+      "Volver")" || return 0
+    case "$choice" in
+      1)
+        "$ENGINE" drive
+        press_enter
+        ;;
+      2)
+        input_screen "Custodio > Configuracion > Drive > Cambiar target" "Nuevo target (ej. custodio_drive:openclaw-backups)" "${CONFIG_DRIVE_TARGET:-no configurado}"
+        read -r new_target
+        [ -z "$new_target" ] && continue
+        header "Custodio > Configuracion > Drive > Confirmar"
+        printf 'Target anterior: %s\n' "${CONFIG_DRIVE_TARGET:-no configurado}"
+        printf 'Target nuevo: %s\n' "$new_target"
+        if confirm "Guardar cambio de target"; then
+          CONFIG_DRIVE_TARGET="$new_target"
+          save_config
+          log "Target Drive actualizado"
+        fi
+        ;;
+      3)
+        printf 'Estado: %s\n' "$(drive_status)"
+        press_enter
+        ;;
+      4)
+        header "Custodio > Configuracion > Drive > Borrar todo el contenido remoto"
+        printf '%s\n' "$(color_text '33' 'Se eliminara todo el contenido remoto bajo el target configurado, manteniendo solo la raiz del target.')"
+        printf 'Target objetivo: %s\n' "${CONFIG_DRIVE_TARGET:-no configurado}"
+        if confirm "Borrar todo el contenido remoto en Drive"; then
+          purge_drive_remote_backups || {
+            printf 'No se pudo purgar Drive.\n'
+            press_enter
+            continue
+          }
+          rm -rf "$REMOTE_DRIVE_DIR"
+          mkdir -p "$REMOTE_DRIVE_DIR"
+          refresh_remote_catalog_state
+          printf 'Drive purgado. El contenido remoto fue eliminado.\n'
+        fi
+        press_enter
+        ;;
+      5)
+        "$ENGINE" drive-vars
+        press_enter
+        ;;
+      6) return 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+configure_passphrase_menu() {
+  load_config
+  while true; do
+    header "Custodio > Configuracion > Cifrado"
+    printf 'Estado actual: %s\n' "$(passphrase_status)"
+    printf 'Version de passphrase: %s\n' "$CONFIG_PASSPHRASE_VERSION_ID"
+    choice="$(menu_select "Acciones de cifrado" \
+      "Ver variables necesarias" \
+      "Cambiar identificador de version de passphrase" \
+      "Volver")" || return 0
+    case "$choice" in
+      1)
+        cat <<'EOF'
+Variable Docker necesaria:
+- CUSTODIO_BACKUP_PASSPHRASE=<frase larga y fuerte>
+
+Nota:
+- si cambias la passphrase real, conserva la anterior si necesitas restaurar snapshots viejos.
+- el identificador de version sirve para catalogar con que passphrase se cifro cada snapshot.
+EOF
+        press_enter
+        ;;
+      2)
+        input_screen "Custodio > Configuracion > Cifrado > Cambiar version" "Nuevo identificador (ej. v2)" "$CONFIG_PASSPHRASE_VERSION_ID"
+        read -r new_id
+        [ -z "$new_id" ] && continue
+        header "Custodio > Configuracion > Cifrado > Confirmar"
+        printf 'Version anterior: %s\n' "$CONFIG_PASSPHRASE_VERSION_ID"
+        printf 'Version nueva: %s\n' "$new_id"
+        printf '%s\n' "$(color_text '33' 'Advertencia: si rotas la passphrase real, conserva la anterior para snapshots viejos.')"
+        if confirm "Guardar cambio de version"; then
+          CONFIG_PASSPHRASE_VERSION_ID="$new_id"
+          save_config
+          log "Identificador de passphrase actualizado. Recuerda cambiar CUSTODIO_BACKUP_PASSPHRASE en Docker."
+        fi
+        ;;
+      3) return 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+configure_retention_menu() {
+  load_config
+  while true; do
+    header "Custodio > Configuracion > Retencion"
+    printf 'Local sensible (dias): %s\n' "$CONFIG_RETENTION_LOCAL_SENSITIVE"
+    printf 'Local no sensible (dias): %s\n' "$CONFIG_RETENTION_LOCAL_NONSENSITIVE"
+    printf 'Drive sensible: %s\n' "$CONFIG_RETENTION_DRIVE_SENSITIVE"
+    printf 'GitHub no sensible: %s\n' "$CONFIG_RETENTION_GITHUB_NONSENSITIVE"
+    choice="$(menu_select "Acciones de retencion" \
+      "Editar retencion local sensible" \
+      "Editar retencion local no sensible" \
+      "Editar retencion Drive sensible" \
+      "Editar retencion GitHub no sensible" \
+      "Restaurar defaults recomendados" \
+      "Volver")" || return 0
+    case "$choice" in
+      1|2|3|4)
+        local field current new_value label
+        case "$choice" in
+          1) field="CONFIG_RETENTION_LOCAL_SENSITIVE"; current="$CONFIG_RETENTION_LOCAL_SENSITIVE"; label="Nueva retencion local sensible (dias)" ;;
+          2) field="CONFIG_RETENTION_LOCAL_NONSENSITIVE"; current="$CONFIG_RETENTION_LOCAL_NONSENSITIVE"; label="Nueva retencion local no sensible (dias)" ;;
+          3) field="CONFIG_RETENTION_DRIVE_SENSITIVE"; current="$CONFIG_RETENTION_DRIVE_SENSITIVE"; label="Nueva retencion Drive sensible (numero o all)" ;;
+          4) field="CONFIG_RETENTION_GITHUB_NONSENSITIVE"; current="$CONFIG_RETENTION_GITHUB_NONSENSITIVE"; label="Nueva retencion GitHub no sensible (numero o all)" ;;
+        esac
+        input_screen "Custodio > Configuracion > Retencion > Editar" "$label" "$current"
+        read -r new_value
+        [ -z "$new_value" ] && continue
+        header "Custodio > Configuracion > Retencion > Confirmar"
+        printf 'Valor actual: %s\n' "$current"
+        printf 'Valor nuevo: %s\n' "$new_value"
+        if confirm "Guardar cambio de retencion"; then
+          printf -v "$field" '%s' "$new_value"
+          save_config
+          log "Retencion actualizada"
+        fi
+        ;;
+      5)
+        CONFIG_RETENTION_LOCAL_SENSITIVE="10"
+        CONFIG_RETENTION_LOCAL_NONSENSITIVE="10"
+        CONFIG_RETENTION_DRIVE_SENSITIVE="all"
+        CONFIG_RETENTION_GITHUB_NONSENSITIVE="all"
+        header "Custodio > Configuracion > Retencion > Restaurar defaults"
+        printf '%s\n' "$(color_text '33' 'Se reemplazaran los valores actuales por los defaults aprobados.')"
+        if confirm "Restaurar defaults de retencion"; then
+          save_config
+          log "Retencion restaurada a defaults"
+        fi
+        ;;
+      6) return 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+configure_frequency_menu() {
+  load_config
+  while true; do
+    header "Custodio > Configuracion > Frecuencia y cron"
+    printf 'Frecuencia actual: diaria\n'
+    printf 'Hora actual: %s\n' "$CONFIG_CRON_TIME"
+    printf 'Zona horaria actual: %s\n' "$CONFIG_TIMEZONE"
+    choice="$(menu_select "Acciones de frecuencia" \
+      "Editar hora" \
+      "Editar zona horaria" \
+      "Restaurar defaults recomendados" \
+      "Volver")" || return 0
+    case "$choice" in
+      1)
+        input_screen "Custodio > Configuracion > Frecuencia y cron > Editar hora" "Nueva hora HH:MM" "$CONFIG_CRON_TIME"
+        read -r t1
+        [ -z "$t1" ] && continue
+        header "Custodio > Configuracion > Frecuencia y cron > Confirmar"
+        printf 'Hora actual: %s\n' "$CONFIG_CRON_TIME"
+        printf 'Hora nueva: %s\n' "$t1"
+        if confirm "Guardar cambio de hora"; then
+          CONFIG_CRON_TIME="$t1"
+          save_config
+          log "Hora actualizada"
+        fi
+        ;;
+      2)
+        input_screen "Custodio > Configuracion > Frecuencia y cron > Editar zona horaria" "Nueva zona horaria" "$CONFIG_TIMEZONE"
+        read -r t2
+        [ -z "$t2" ] && continue
+        header "Custodio > Configuracion > Frecuencia y cron > Confirmar"
+        printf 'Zona actual: %s\n' "$CONFIG_TIMEZONE"
+        printf 'Zona nueva: %s\n' "$t2"
+        if confirm "Guardar cambio de zona horaria"; then
+          CONFIG_TIMEZONE="$t2"
+          save_config
+          log "Zona horaria actualizada"
+        fi
+        ;;
+      3)
+        CONFIG_CRON_TIME="00:00"
+        CONFIG_TIMEZONE="UTC"
+        header "Custodio > Configuracion > Frecuencia y cron > Restaurar defaults"
+        printf '%s\n' "$(color_text '33' 'Se restauraran hora 00:00 y zona UTC.')"
+        if confirm "Restaurar defaults de frecuencia"; then
+          save_config
+          log "Frecuencia/zona horaria restauradas a defaults"
+        fi
+        ;;
+      4) return 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+configure_inclusion_rules_menu() {
+  load_config
+  local default_include default_exclude
+  default_include="AGENTS.md,HEARTBEAT.md,IDENTITY.md,MEMORY.md,SOUL.md,TOOLS.md,USER.md,CONFIG_INICIAL.md,*.md,*.txt,*.json,*.toml,*.yaml,*.yml,.gitignore,.editorconfig,bin/**,docs/**,skills/**,memory/**,exports/**,installer/**,templates/**,assets/**,references/**,prompts/**,emergency/state/**"
+  default_exclude=".git/**,.env,.env.*,*.sqlite,*.sqlite-*,*.sqlite.*,*.db,*.key,*.pem,*.enc,*secret*,*token*,*credential*,*oauth*,node_modules/**,__pycache__/**,vendor/**,dist/**,emergency/**,*.tgz,*.tar.gz"
+  while true; do
+    header "Custodio > Configuracion > Reglas no sensibles"
+    print_two_lists_side_by_side "Inclusiones activas" "$CONFIG_NONSENSITIVE_INCLUDE_RULES" "Exclusiones activas" "$CONFIG_NONSENSITIVE_EXCLUDE_RULES"
+    choice="$(menu_select "Acciones de reglas no sensibles" \
+      "Editar inclusiones" \
+      "Editar exclusiones" \
+      "Agregar nueva inclusion" \
+      "Agregar nueva exclusion" \
+      "Ver reglas completas" \
+      "Restaurar defaults recomendados" \
+      "Volver")" || return 0
+    case "$choice" in
+      1|2)
+        local current_rules selected_csv selected_lines updated_rules target_var rules_title
+        if [ "$choice" = "1" ]; then
+          current_rules="$CONFIG_NONSENSITIVE_INCLUDE_RULES"
+          target_var="CONFIG_NONSENSITIVE_INCLUDE_RULES"
+          rules_title="Custodio > Configuracion > Reglas no sensibles > Editar inclusiones"
+        else
+          current_rules="$CONFIG_NONSENSITIVE_EXCLUDE_RULES"
+          target_var="CONFIG_NONSENSITIVE_EXCLUDE_RULES"
+          rules_title="Custodio > Configuracion > Reglas no sensibles > Editar exclusiones"
+        fi
+        IFS=',' read -r -a selected_lines <<<"$current_rules"
+        local options=() indices=() i=1 trimmed
+        for trimmed in "${selected_lines[@]}"; do
+          trimmed="$(printf '%s' "$trimmed" | sed 's/^ *//; s/ *$//')"
+          [ -z "$trimmed" ] && continue
+          options+=("$trimmed")
+          indices+=("$i")
+          i=$((i + 1))
+        done
+        selected_csv="$(IFS=,; printf '%s' "${indices[*]}")"
+        if [ "${#options[@]}" -eq 0 ]; then
+          printf 'No hay reglas para editar.\n'
+          press_enter
+          continue
+        fi
+        local picked
+        picked="$(menu_multi_select "$rules_title" "$selected_csv" "${options[@]}")" || continue
+        local out=() n=1 keep
+        IFS=',' read -r -a keep <<<"$picked"
+        for trimmed in "${options[@]}"; do
+          if printf '%s\n' "${keep[@]}" | grep -qx "$n"; then
+            out+=("$trimmed")
+          fi
+          n=$((n + 1))
+        done
+        updated_rules="$(IFS=,; printf '%s' "${out[*]}")"
+        header "Custodio > Configuracion > Reglas no sensibles > Confirmar"
+        printf 'Valor nuevo: %s\n' "$updated_rules"
+        if confirm "Guardar reglas seleccionadas"; then
+          printf -v "$target_var" '%s' "$updated_rules"
+          save_config
+          log "Reglas no sensibles actualizadas"
+        fi
+        ;;
+      3|4)
+        local label current_value new_rule
+        if [ "$choice" = "3" ]; then
+          label="Nueva inclusion"
+          current_value="$CONFIG_NONSENSITIVE_INCLUDE_RULES"
+        else
+          label="Nueva exclusion"
+          current_value="$CONFIG_NONSENSITIVE_EXCLUDE_RULES"
+        fi
+        header "Custodio > Configuracion > Reglas no sensibles > Agregar"
+        if [ "$choice" = "3" ]; then
+          print_two_lists_side_by_side "Inclusiones activas" "$CONFIG_NONSENSITIVE_INCLUDE_RULES" "Exclusiones activas" "$CONFIG_NONSENSITIVE_EXCLUDE_RULES"
+        else
+          print_two_lists_side_by_side "Inclusiones activas" "$CONFIG_NONSENSITIVE_INCLUDE_RULES" "Exclusiones activas" "$CONFIG_NONSENSITIVE_EXCLUDE_RULES"
+        fi
+        printf '\n%s\n' "$(subtle_text 'Deja vacio y presiona Enter para cancelar sin agregar.')"
+        printf '%s\n> ' "$label"
+        read -r new_rule
+        [ -z "$new_rule" ] && continue
+        header "Custodio > Configuracion > Reglas no sensibles > Confirmar"
+        printf 'Nueva regla: %s\n' "$new_rule"
+        if confirm "Agregar regla"; then
+          if [ "$choice" = "3" ]; then
+            CONFIG_NONSENSITIVE_INCLUDE_RULES="${CONFIG_NONSENSITIVE_INCLUDE_RULES},$new_rule"
+          else
+            CONFIG_NONSENSITIVE_EXCLUDE_RULES="${CONFIG_NONSENSITIVE_EXCLUDE_RULES},$new_rule"
+          fi
+          save_config
+          log "Regla agregada"
+        fi
+        ;;
+      5)
+        header "Custodio > Configuracion > Reglas no sensibles > Ver reglas"
+        print_two_lists_side_by_side "Inclusiones" "$CONFIG_NONSENSITIVE_INCLUDE_RULES" "Exclusiones" "$CONFIG_NONSENSITIVE_EXCLUDE_RULES"
+        press_enter
+        ;;
+      6)
+        CONFIG_NONSENSITIVE_INCLUDE_RULES="$default_include"
+        CONFIG_NONSENSITIVE_EXCLUDE_RULES="$default_exclude"
+        header "Custodio > Configuracion > Reglas no sensibles > Restaurar defaults"
+        printf '%s\n' "$(color_text '33' 'Se reemplazaran las reglas actuales por los defaults recomendados.')"
+        if confirm "Restaurar defaults de reglas no sensibles"; then
+          save_config
+          log "Reglas no sensibles restauradas a defaults"
+        fi
+        ;;
+      7) return 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+configuration_menu() {
+  while true; do
+    header "Custodio > Configuracion"
+    choice="$(menu_select "Configuracion" \
+      "GitHub: configurar, validar y purgar remoto" \
+      "Drive: configurar, validar y purgar remoto" \
+      "Configurar/Reconfigurar passphrase" \
+      "Configurar retencion" \
+      "Configurar frecuencia" \
+      "Configurar inclusiones/exclusiones no sensibles" \
+      "Volver")" || return 0
+    case "$choice" in
+      1) configure_github_menu ;;
+      2) configure_drive_menu ;;
+      3) configure_passphrase_menu ;;
+      4) configure_retention_menu ;;
+      5) configure_frequency_menu ;;
+      6) configure_inclusion_rules_menu ;;
+      7) return 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+parse_snapshot_id_from_output() {
+  printf '%s\n' "$1" | awk -F= '/snapshot_id=/{print $2}' | tail -n 1
+}
+
+run_engine() {
+  local output
+  if ! output="$("$ENGINE" "$@" 2>&1)"; then
+    printf '%s\n' "$output"
+    return 1
+  fi
+  printf '%s\n' "$output"
+}
+
+scope_manifest_path() {
+  local scope="$1"
+  local snapshot_id="$2"
+  case "$scope" in
+    openclaw-global) printf '%s/openclaw/%s/manifest.txt\n' "$LOCAL_ROOT" "$snapshot_id" ;;
+    agent/*)
+      if [ -f "$LOCAL_ROOT/sensitive/${scope#agent/}/$snapshot_id/manifest.txt" ]; then
+        printf '%s/sensitive/%s/%s/manifest.txt\n' "$LOCAL_ROOT" "${scope#agent/}" "$snapshot_id"
+      else
+        printf '%s/nonsensitive/%s/manifest.txt\n' "$LOCAL_ROOT" "$snapshot_id"
+      fi
+      ;;
+    *) printf '\n' ;;
+  esac
+}
+
+update_scope_after_snapshot() {
+  local scope="$1"
+  local snapshot_id="$2"
+  local previous_restorable
+  load_scope_state "$scope"
+  previous_restorable="${SCOPE_LAST_RESTORABLE_SNAPSHOT_ID:-}"
+  SCOPE_LAST_SNAPSHOT_ID="$snapshot_id"
+  SCOPE_LAST_BACKUP_AT="$(now_iso)"
+  SCOPE_PENDING_UPLOADS=""
+  if [ -f "$(catalog_record_file "$scope" "$snapshot_id")" ]; then
+    load_record "$scope" "$snapshot_id"
+    if record_is_restorable_for_scope "$scope"; then
+      SCOPE_LAST_RESTORABLE_SNAPSHOT_ID="$snapshot_id"
+    else
+      SCOPE_LAST_RESTORABLE_SNAPSHOT_ID="$previous_restorable"
+    fi
+  fi
+  if [ "$SCOPE_MODE" = "live" ]; then
+    mark_scope_snapshot_flags "$scope" "$snapshot_id" "live_reference" "yes"
+  fi
+  mark_scope_snapshot_flags "$scope" "$snapshot_id" "last_snapshot" "yes"
+  if [ "${SCOPE_LAST_RESTORABLE_SNAPSHOT_ID:-}" = "$snapshot_id" ]; then
+    mark_scope_snapshot_flags "$scope" "$snapshot_id" "last_restorable" "yes"
+  fi
+  save_scope_state "$scope"
+}
+
+sync_catalog_for_general_backup() {
+  local snapshot_id="$1"
+  local agent_id
+  local gh_status_val
+  local drive_status_val
+  gh_status_val="pending"
+  drive_status_val="pending"
+  [ "$(github_status)" = "configurado_y_validado" ] && gh_status_val="ok"
+  if [ "$(passphrase_status)" = "configurado_y_validado" ] && [ "$(drive_status)" = "configurado_y_validado" ]; then
+    drive_status_val="ok"
+  fi
+
+  for agent_id in $(list_agent_ids); do
+    record_snapshot "agent/$agent_id" "$snapshot_id" "agent" "agent-complete" "complete" "ok" "$gh_status_val" "ok" "$drive_status_val" "no" "backup general" "$(now_iso)" "$(scope_manifest_path "agent/$agent_id" "$snapshot_id")"
+    update_scope_after_snapshot "agent/$agent_id" "$snapshot_id"
+    if [ "$gh_status_val" != "ok" ] || [ "$drive_status_val" != "ok" ]; then
+      load_scope_state "agent/$agent_id"
+      SCOPE_PENDING_UPLOADS="github=$gh_status_val drive=$drive_status_val"
+      save_scope_state "agent/$agent_id"
+    fi
+  done
+
+  record_snapshot "openclaw-global" "$snapshot_id" "openclaw-global" "openclaw-global" "sensitive" "no_aplica" "no_aplica" "ok" "$drive_status_val" "no" "backup openclaw/global" "$(now_iso)" "$(scope_manifest_path "openclaw-global" "$snapshot_id")"
+  update_scope_after_snapshot "openclaw-global" "$snapshot_id"
+  if [ "$drive_status_val" != "ok" ]; then
+    load_scope_state "openclaw-global"
+    SCOPE_PENDING_UPLOADS="drive=$drive_status_val"
+    save_scope_state "openclaw-global"
+  fi
+}
+
+sync_catalog_for_agent_backup() {
+  local snapshot_id="$1"
+  local agent_id="$2"
+  local gh_status_val drive_status_val
+  gh_status_val="pending"
+  drive_status_val="pending"
+  [ "$(github_status)" = "configurado_y_validado" ] && gh_status_val="ok"
+  if [ "$(passphrase_status)" = "configurado_y_validado" ] && [ "$(drive_status)" = "configurado_y_validado" ]; then
+    drive_status_val="ok"
+  fi
+  record_snapshot "agent/$agent_id" "$snapshot_id" "agent" "agent-complete" "complete" "ok" "$gh_status_val" "ok" "$drive_status_val" "no" "backup agente" "$(now_iso)" "$(scope_manifest_path "agent/$agent_id" "$snapshot_id")"
+  update_scope_after_snapshot "agent/$agent_id" "$snapshot_id"
+  if [ "$gh_status_val" != "ok" ] || [ "$drive_status_val" != "ok" ]; then
+    load_scope_state "agent/$agent_id"
+    SCOPE_PENDING_UPLOADS="github=$gh_status_val drive=$drive_status_val"
+    save_scope_state "agent/$agent_id"
+  fi
+}
+
+run_backup_general() {
+  local output snapshot_id drive_push_ok="no" github_push_ok="no"
+  output="$(run_engine backup general)" || { printf '%s\n' "$output"; press_enter; return 1; }
+  printf '%s\n' "$output"
+  snapshot_id="$(parse_snapshot_id_from_output "$output")"
+  [ -n "$snapshot_id" ] || die "no pude obtener snapshot_id del backup general"
+  sync_catalog_for_general_backup "$snapshot_id"
+  if [ "$(github_status)" = "configurado_y_validado" ]; then
+    if run_engine push github "$snapshot_id" >/dev/null 2>&1; then
+      github_push_ok="yes"
+    fi
+  fi
+  if [ "$(drive_status)" = "configurado_y_validado" ] && [ "$(passphrase_status)" = "configurado_y_validado" ]; then
+    if run_engine push drive openclaw "$snapshot_id" >/dev/null 2>&1; then
+      drive_push_ok="yes"
+    fi
+    local agent_id
+    for agent_id in $(list_agent_ids); do
+      run_engine push drive "$agent_id" "$snapshot_id" >/dev/null 2>&1 || drive_push_ok="partial"
+      load_record "agent/$agent_id" "$snapshot_id"
+      [ "$drive_push_ok" = "yes" ] && RECORD_DRIVE_SENSITIVE_STATUS="ok"
+      [ "$github_push_ok" = "yes" ] && RECORD_GITHUB_NONSENSITIVE_STATUS="ok"
+      save_record "agent/$agent_id" "$snapshot_id"
+      load_scope_state "agent/$agent_id"
+      if [ "$github_push_ok" = "yes" ] && [ "$drive_push_ok" = "yes" ]; then
+        SCOPE_PENDING_UPLOADS=""
+      fi
+      save_scope_state "agent/$agent_id"
+    done
+    load_record "openclaw-global" "$snapshot_id"
+    [ "$drive_push_ok" = "yes" ] && RECORD_DRIVE_SENSITIVE_STATUS="ok"
+    save_record "openclaw-global" "$snapshot_id"
+    load_scope_state "openclaw-global"
+    [ "$drive_push_ok" = "yes" ] && SCOPE_PENDING_UPLOADS=""
+    save_scope_state "openclaw-global"
+  fi
+  if [ "$github_push_ok" = "yes" ]; then
+    local agent_id
+    for agent_id in $(list_agent_ids); do
+      load_record "agent/$agent_id" "$snapshot_id"
+      RECORD_GITHUB_NONSENSITIVE_STATUS="ok"
+      save_record "agent/$agent_id" "$snapshot_id"
+    done
+  fi
+  press_enter
+}
+
+run_backup_openclaw() {
+  local output snapshot_id
+  if [ "$(passphrase_status)" != "configurado_y_validado" ]; then
+    printf 'No es posible generar backup global sensible sin passphrase.\n'
+    press_enter
+    return 1
+  fi
+  output="$(run_engine backup openclaw)" || { printf '%s\n' "$output"; press_enter; return 1; }
+  printf '%s\n' "$output"
+  snapshot_id="$(parse_snapshot_id_from_output "$output")"
+  [ -n "$snapshot_id" ] || die "no pude obtener snapshot_id del backup openclaw"
+  record_snapshot "openclaw-global" "$snapshot_id" "openclaw-global" "openclaw-global" "sensitive" "no_aplica" "no_aplica" "ok" "pending" "no" "backup openclaw" "$(now_iso)" "$(scope_manifest_path "openclaw-global" "$snapshot_id")"
+  update_scope_after_snapshot "openclaw-global" "$snapshot_id"
+  if [ "$(drive_status)" = "configurado_y_validado" ]; then
+    run_engine push drive openclaw "$snapshot_id" >/dev/null || true
+    load_record "openclaw-global" "$snapshot_id"
+    RECORD_DRIVE_SENSITIVE_STATUS="ok"
+    save_record "openclaw-global" "$snapshot_id"
+  else
+    load_scope_state "openclaw-global"
+    SCOPE_PENDING_UPLOADS="drive=pending"
+    save_scope_state "openclaw-global"
+  fi
+  press_enter
+}
+
+choose_agent() {
+  local agents
+  mapfile -t agents < <(list_agent_ids)
+  if [ "${#agents[@]}" -eq 0 ]; then
+    printf 'No hay agentes disponibles.\n' >&2
+    return 1
+  fi
+  local choice
+  choice="$(menu_select "Custodio > Seleccion de agente" "${agents[@]}")" || return 1
+  if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "${#agents[@]}" ]; then
+    return 1
+  fi
+  printf '%s\n' "${agents[$((choice - 1))]}"
+}
+
+run_backup_agent() {
+  local agent_id="$1"
+  local mode="${2:-full}"
+  local output snapshot_id
+  case "$mode" in
+    full) output="$(run_engine backup agent "$agent_id")" || { printf '%s\n' "$output"; press_enter; return 1; } ;;
+    nonsensitive) output="$(run_engine backup nonsensitive "$agent_id")" || { printf '%s\n' "$output"; press_enter; return 1; } ;;
+    sensitive) output="$(run_engine backup sensitive "$agent_id")" || { printf '%s\n' "$output"; press_enter; return 1; } ;;
+    *) die "modo de backup de agente no soportado: $mode" ;;
+  esac
+  printf '%s\n' "$output"
+  snapshot_id="$(parse_snapshot_id_from_output "$output")"
+  [ -n "$snapshot_id" ] || die "no pude obtener snapshot_id del backup del agente"
+  if [ "$mode" = "full" ]; then
+    sync_catalog_for_agent_backup "$snapshot_id" "$agent_id"
+  elif [ "$mode" = "nonsensitive" ]; then
+    record_snapshot "agent/$agent_id" "$snapshot_id" "agent" "agent-nonsensitive" "nonsensitive" "ok" "pending" "missing" "missing" "no" "backup agente no sensible" "$(now_iso)" "$LOCAL_ROOT/nonsensitive/$snapshot_id/manifest.txt"
+    update_scope_after_snapshot "agent/$agent_id" "$snapshot_id"
+    load_scope_state "agent/$agent_id"
+    SCOPE_PENDING_UPLOADS="github=pending"
+    save_scope_state "agent/$agent_id"
+  else
+    record_snapshot "agent/$agent_id" "$snapshot_id" "agent" "agent-sensitive" "sensitive" "missing" "missing" "ok" "pending" "no" "backup agente sensible" "$(now_iso)" "$LOCAL_ROOT/sensitive/$agent_id/$snapshot_id/manifest.txt"
+    update_scope_after_snapshot "agent/$agent_id" "$snapshot_id"
+    load_scope_state "agent/$agent_id"
+    SCOPE_PENDING_UPLOADS="drive=pending"
+    save_scope_state "agent/$agent_id"
+  fi
+  if [ "$mode" != "sensitive" ] && [ "$(github_status)" = "configurado_y_validado" ]; then
+    if run_engine push github "$snapshot_id" >/dev/null 2>&1; then
+      load_record "agent/$agent_id" "$snapshot_id"
+      RECORD_GITHUB_NONSENSITIVE_STATUS="ok"
+      save_record "agent/$agent_id" "$snapshot_id"
+    fi
+  fi
+  if [ "$(drive_status)" = "configurado_y_validado" ] && [ "$(passphrase_status)" = "configurado_y_validado" ]; then
+    if [ "$mode" != "nonsensitive" ] && run_engine push drive "$agent_id" "$snapshot_id" >/dev/null 2>&1; then
+      load_record "agent/$agent_id" "$snapshot_id"
+      RECORD_DRIVE_SENSITIVE_STATUS="ok"
+      save_record "agent/$agent_id" "$snapshot_id"
+      load_scope_state "agent/$agent_id"
+      case "$mode" in
+        full) SCOPE_PENDING_UPLOADS="" ;;
+        sensitive) SCOPE_PENDING_UPLOADS="" ;;
+      esac
+      save_scope_state "agent/$agent_id"
+    fi
+  fi
+  press_enter
+}
+
+backups_menu() {
+  while true; do
+    header "Custodio > Backups"
+    choice="$(menu_select "Backups" \
+      "Ejecutar backup snapshot OpenClaw" \
+      "Ejecutar backup general completo" \
+      "Ejecutar backup de un agente" \
+      "Ejecutar backup no sensible" \
+      "Ejecutar backup sensible" \
+      "Ver ultimos backups" \
+      "Volver")" || return 0
+    case "$choice" in
+      1)
+        header "Custodio > Backups > Snapshot OpenClaw global"
+        printf 'Incluye estado global y manifiesto de composicion.\n'
+        printf 'No modifica el estado vivo actual.\n'
+        if confirm "Ejecutar snapshot OpenClaw global"; then
+          run_backup_openclaw
+        fi
+        ;;
+      2)
+        header "Custodio > Backups > General completo"
+        printf 'Resultado esperado:\n'
+        printf -- '- no sensible local: si\n'
+        printf -- '- no sensible GitHub: %s\n' "$([ "$(github_status)" = "configurado_y_validado" ] && printf si || printf no)"
+        printf -- '- sensible local: %s\n' "$([ "$(passphrase_status)" = "configurado_y_validado" ] && printf si || printf no)"
+        printf -- '- sensible Drive: %s\n' "$([ "$(drive_status)" = "configurado_y_validado" ] && [ "$(passphrase_status)" = "configurado_y_validado" ] && printf si || printf no)"
+        if confirm "Ejecutar backup general completo"; then
+          run_backup_general
+        fi
+        ;;
+      3)
+        local agent_id
+        agent_id="$(choose_agent)" || { press_enter; continue; }
+        header "Custodio > Backups > Agente > $agent_id"
+        printf 'Se generara backup completo del agente.\n'
+        if confirm "Ejecutar backup completo del agente $agent_id"; then
+          run_backup_agent "$agent_id"
+        fi
+        ;;
+      4)
+        local agent_id
+        agent_id="$(choose_agent)" || { press_enter; continue; }
+        header "Custodio > Backups > Agente > $agent_id > Solo no sensible"
+        if confirm "Ejecutar backup no sensible del agente $agent_id"; then
+          run_backup_agent "$agent_id" "nonsensitive"
+        fi
+        ;;
+      5)
+        local agent_id
+        agent_id="$(choose_agent)" || { press_enter; continue; }
+        if [ "$(passphrase_status)" != "configurado_y_validado" ]; then
+          printf 'No se puede generar backup sensible sin passphrase.\n'
+          press_enter
+          continue
+        fi
+        header "Custodio > Backups > Agente > $agent_id > Solo sensible"
+        if confirm "Ejecutar backup sensible del agente $agent_id"; then
+          run_backup_agent "$agent_id" "sensitive"
+        fi
+        ;;
+      6)
+        show_status_general
+        press_enter
+        ;;
+      7) return 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+snapshot_id_to_epoch() {
+  local id="$1"
+  date -u -d "${id:0:4}-${id:4:2}-${id:6:2} ${id:9:2}:${id:11:2}:${id:13:2} UTC" +%s 2>/dev/null || printf '0\n'
+}
+
+latest_file_mtime_epoch() {
+  local path="$1"
+  find "$path" -type f -printf '%T@\n' 2>/dev/null | sort -nr | head -n 1 | cut -d. -f1
+}
+
+scope_live_needs_protection() {
+  local scope="$1"
+  load_scope_state "$scope"
+  if [ "$scope" = "openclaw-global" ]; then
+    local root="$OPENCLAW_ROOT/state"
+    local live_epoch
+    live_epoch="$(latest_file_mtime_epoch "$OPENCLAW_ROOT" || true)"
+    [ -n "$SCOPE_LAST_SNAPSHOT_ID" ] || return 0
+    local snap_epoch
+    snap_epoch="$(snapshot_id_to_epoch "$SCOPE_LAST_SNAPSHOT_ID")"
+    [ "${live_epoch:-0}" -gt "${snap_epoch:-0}" ]
+    return
+  fi
+  local agent_id="${scope#agent/}"
+  local live_epoch=0 epoch_part=0
+  epoch_part="$(latest_file_mtime_epoch "$(workspace_for_agent "$agent_id")" || true)"; [ -n "$epoch_part" ] && [ "$epoch_part" -gt "$live_epoch" ] && live_epoch="$epoch_part"
+  epoch_part="$(latest_file_mtime_epoch "$(agent_dir_for_agent "$agent_id")" || true)"; [ -n "$epoch_part" ] && [ "$epoch_part" -gt "$live_epoch" ] && live_epoch="$epoch_part"
+  epoch_part="$(latest_file_mtime_epoch "$(sessions_dir_for_agent "$agent_id")" || true)"; [ -n "$epoch_part" ] && [ "$epoch_part" -gt "$live_epoch" ] && live_epoch="$epoch_part"
+  [ -n "$SCOPE_LAST_SNAPSHOT_ID" ] || return 0
+  local snap_epoch
+  snap_epoch="$(snapshot_id_to_epoch "$SCOPE_LAST_SNAPSHOT_ID")"
+  [ "$live_epoch" -gt "${snap_epoch:-0}" ]
+}
+
+copy_tree() {
+  local src="$1"
+  local dest="$2"
+  mkdir -p "$dest"
+  tar -C "$src" -cf - . | tar -C "$dest" -xf -
+}
+
+encrypt_tar_from_root() {
+  local root_dir="$1"
+  local encrypted_path="$2"
+  shift 2
+  [ -n "${CUSTODIO_BACKUP_PASSPHRASE:-}" ] || die "falta CUSTODIO_BACKUP_PASSPHRASE"
+  local tmp_tar="$TMP_DIR/$(basename "$encrypted_path").tar.gz"
+  rm -f "$tmp_tar" "$encrypted_path"
+  tar -C "$root_dir" -czf "$tmp_tar" "$@"
+  openssl enc -aes-256-cbc -pbkdf2 -salt -in "$tmp_tar" -out "$encrypted_path" -pass env:CUSTODIO_BACKUP_PASSPHRASE >/dev/null 2>&1
+  rm -f "$tmp_tar"
+}
+
+create_prechange_snapshot_for_scope() {
+  local scope="$1"
+  local mode="$2"
+  local snapshot_id
+  snapshot_id="$(now_snapshot_id)_prechange"
+
+  if [ "$scope" = "openclaw-global" ]; then
+    [ "$mode" = "full" ] || mode="full"
+    [ "$(passphrase_status)" = "configurado_y_validado" ] || die "no se puede proteger OpenClaw global sin passphrase"
+    mkdir -p "$LOCAL_ROOT/openclaw/$snapshot_id"
+    encrypt_tar_from_root "$OPENCLAW_ROOT" "$LOCAL_ROOT/openclaw/$snapshot_id/openclaw-global.tar.gz.enc" \
+      credentials devices identity logs media plugin-skills skill-workshop state workspace-attestations \
+      openclaw.json openclaw.json.last-good openclaw.json.bak openclaw.json.bak.1 openclaw.json.bak.2 openclaw.json.bak.3 openclaw.json.bak.4
+    printf 'created_at=%s\nkind=prechange_openclaw\n' "$(now_iso)" >"$LOCAL_ROOT/openclaw/$snapshot_id/manifest.txt"
+    record_snapshot "$scope" "$snapshot_id" "openclaw-global" "prechange" "sensitive" "no_aplica" "no_aplica" "ok" "missing" "yes" "resguardo pre-cambio" "estado vivo previo" "$LOCAL_ROOT/openclaw/$snapshot_id/manifest.txt"
+  else
+    local agent_id="${scope#agent/}"
+    mkdir -p "$LOCAL_ROOT/nonsensitive/$snapshot_id"
+    copy_tree "$(workspace_for_agent "$agent_id")" "$LOCAL_ROOT/nonsensitive/$snapshot_id/$(basename "$(workspace_for_agent "$agent_id")")"
+    local local_sensitive_status="missing"
+    if [ "$mode" = "full" ] && [ "$(passphrase_status)" = "configurado_y_validado" ]; then
+      mkdir -p "$LOCAL_ROOT/sensitive/$agent_id/$snapshot_id"
+      encrypt_tar_from_root "$OPENCLAW_ROOT" "$LOCAL_ROOT/sensitive/$agent_id/$snapshot_id/$agent_id-full.tar.gz.enc" \
+        "agents/$agent_id/agent" "agents/$agent_id/sessions"
+      local env_export_dir="$TMP_DIR/prechange-env-$snapshot_id-$agent_id"
+      mkdir -p "$env_export_dir/agents/$agent_id"
+      export_env_file "$env_export_dir/agents/$agent_id/runtime-env.txt"
+      encrypt_tar_from_root "$env_export_dir" "$LOCAL_ROOT/sensitive/$agent_id/$snapshot_id/$agent_id-env.tar.gz.enc" "agents/$agent_id/runtime-env.txt"
+      rm -rf "$env_export_dir"
+      local_sensitive_status="ok"
+      printf 'created_at=%s\nkind=prechange_agent\n' "$(now_iso)" >"$LOCAL_ROOT/sensitive/$agent_id/$snapshot_id/manifest.txt"
+    fi
+    record_snapshot "$scope" "$snapshot_id" "agent" "prechange" "$mode" "ok" "missing" "$local_sensitive_status" "missing" "yes" "resguardo pre-cambio" "estado vivo previo" "$(scope_manifest_path "$scope" "$snapshot_id")"
+  fi
+
+  load_scope_state "$scope"
+  SCOPE_PRECHANGE_SNAPSHOT_ID="$snapshot_id"
+  SCOPE_PRECHANGE_MODE="$mode"
+  save_scope_state "$scope"
+  printf '%s\n' "$snapshot_id"
+}
+
+ensure_prechange_for_scope() {
+  local scope="$1"
+  local mode="$2"
+  load_scope_state "$scope"
+  if [ "$SCOPE_MODE" = "test" ] && [ -n "$SCOPE_PRECHANGE_SNAPSHOT_ID" ]; then
+    printf '%s\n' "$SCOPE_PRECHANGE_SNAPSHOT_ID"
+    return 0
+  fi
+  if scope_live_needs_protection "$scope"; then
+    create_prechange_snapshot_for_scope "$scope" "$mode"
+  else
+    printf '%s\n' "${SCOPE_LAST_SNAPSHOT_ID:-}"
+  fi
+}
+
+list_scope_snapshots() {
+  local scope="$1"
+  find "$(scope_catalog_dir "$scope")" -mindepth 1 -maxdepth 1 -type f -name '*.env' -printf '%f\n' 2>/dev/null | sed 's/\.env$//' | sort -r
+}
+
+choose_snapshot_for_scope() {
+  local scope="$1"
+  local records options=()
+  mapfile -t records < <(list_scope_snapshots "$scope")
+  if [ "${#records[@]}" -eq 0 ]; then
+    printf 'No hay snapshots catalogados para %s.\n' "$(scope_label "$scope")" >&2
+    return 1
+  fi
+  local rec
+  for rec in "${records[@]}"; do
+    load_record "$scope" "$rec"
+    local label="$rec"
+    [ "$RECORD_IS_CONFIRMED" = "yes" ] && label="$label [confirmada]"
+    [ "$RECORD_IS_CURRENTLY_DEPLOYED" = "yes" ] && label="$label [desplegada]"
+    [ "$RECORD_IS_PRECHANGE_SAFEGUARD" = "yes" ] && label="$label [pre-cambio]"
+    options+=("$label")
+  done
+  local choice
+  choice="$(menu_select "Custodio > Versiones > $(scope_label "$scope")" "${options[@]}")" || return 1
+  if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "${#records[@]}" ]; then
+    return 1
+  fi
+  printf '%s\n' "${records[$((choice - 1))]}"
+}
+
+prepare_github_snapshot_locally() {
+  local snapshot_id="$1"
+  local local_dir="$LOCAL_ROOT/nonsensitive/$snapshot_id"
+  [ -d "$local_dir" ] && return 0
+  [ "$(github_status)" = "configurado_y_validado" ] || return 1
+  run_engine fetch github "$snapshot_id" >/dev/null 2>&1
+}
+
+prepare_drive_snapshot_locally() {
+  local scope="$1"
+  local snapshot_id="$2"
+  [ "$(drive_status)" = "configurado_y_validado" ] || return 1
+  local rc
+  rc="$(rclone_bin)" || return 1
+  load_config
+  case "$scope" in
+    openclaw-global)
+      mkdir -p "$LOCAL_ROOT/openclaw/$snapshot_id"
+      [ -f "$LOCAL_ROOT/openclaw/$snapshot_id/openclaw-global.tar.gz.enc" ] && return 0
+      run_engine fetch drive openclaw "$snapshot_id" >/dev/null 2>&1
+      ;;
+    agent/*)
+      local agent_id="${scope#agent/}"
+      mkdir -p "$LOCAL_ROOT/sensitive/$agent_id/$snapshot_id"
+      [ -f "$LOCAL_ROOT/sensitive/$agent_id/$snapshot_id/$agent_id-full.tar.gz.enc" ] && return 0
+      run_engine fetch drive "$agent_id" "$snapshot_id" >/dev/null 2>&1
+      ;;
+  esac
+}
+
+restore_scope_snapshot_live() {
+  local scope="$1"
+  local snapshot_id="$2"
+  local mode="$3"
+  local prechange_mode="$4"
+  local prechange_snapshot
+
+  prechange_snapshot="$(ensure_prechange_for_scope "$scope" "$prechange_mode")"
+  log "Resguardo previo asociado: ${prechange_snapshot:-ninguno}"
+
+  case "$scope" in
+    openclaw-global)
+      prepare_drive_snapshot_locally "$scope" "$snapshot_id" || true
+      "$ENGINE" restore openclaw "$snapshot_id" --apply-live
+      ;;
+    agent/*)
+      local agent_id="${scope#agent/}"
+      if [ "$mode" = "nonsensitive" ]; then
+        prepare_github_snapshot_locally "$snapshot_id" || true
+        "$ENGINE" restore agent-nonsensitive "$agent_id" "$snapshot_id" --apply-live
+      else
+        prepare_github_snapshot_locally "$snapshot_id" || true
+        prepare_drive_snapshot_locally "$scope" "$snapshot_id" || true
+        "$ENGINE" restore agent-full "$agent_id" "$snapshot_id" --apply-live
+      fi
+      ;;
+  esac
+
+  load_scope_state "$scope"
+  SCOPE_MODE="test"
+  SCOPE_CURRENT_DEPLOYED_SNAPSHOT_ID="$snapshot_id"
+  SCOPE_LAST_RESTORE_AT="$(now_iso)"
+  save_scope_state "$scope"
+  mark_scope_snapshot_flags "$scope" "$snapshot_id" "deployed" "yes"
+}
+
+return_scope_to_prechange() {
+  local scope="$1"
+  load_scope_state "$scope"
+  [ -n "$SCOPE_PRECHANGE_SNAPSHOT_ID" ] || die "no hay resguardo pre-cambio para este ambito"
+  local target="$SCOPE_PRECHANGE_SNAPSHOT_ID"
+  local mode="${SCOPE_PRECHANGE_MODE:-full}"
+  case "$scope" in
+    openclaw-global)
+      "$ENGINE" restore openclaw "$target" --apply-live
+      ;;
+    agent/*)
+      local agent_id="${scope#agent/}"
+      if [ "$mode" = "nonsensitive" ]; then
+        "$ENGINE" restore agent-nonsensitive "$agent_id" "$target" --apply-live
+      else
+        "$ENGINE" restore agent-full "$agent_id" "$target" --apply-live
+      fi
+      ;;
+  esac
+  SCOPE_MODE="live"
+  SCOPE_CURRENT_DEPLOYED_SNAPSHOT_ID=""
+  SCOPE_LAST_RESTORE_AT="$(now_iso)"
+  save_scope_state "$scope"
+}
+
+confirm_scope_snapshot() {
+  local scope="$1"
+  local snapshot_id="$2"
+  load_scope_state "$scope"
+  SCOPE_CURRENT_CONFIRMED_SNAPSHOT_ID="$snapshot_id"
+  save_scope_state "$scope"
+  mark_scope_snapshot_flags "$scope" "$snapshot_id" "confirmed" "yes"
+}
+
+show_record_details() {
+  local scope="$1"
+  local snapshot_id="$2"
+  load_record "$scope" "$snapshot_id"
+  snapshot_origin_components_for_current_record
+  local completeness
+  completeness="$(snapshot_completeness_for_current_record)"
+  header "Custodio > Detalle de version"
+  print_kv "Snapshot" "$snapshot_id $(status_badge "$completeness")"
+  print_kv "Creado" "${RECORD_CREATED_AT:-desconocido}"
+  print_kv "Tipo" "${RECORD_KIND:-desconocido}"
+  print_kv "Sensibilidad" "${RECORD_SENSITIVITY:-desconocida}"
+  print_kv "Label" "${RECORD_LABEL:-sin label}"
+  print_kv "Notas" "${RECORD_NOTES:-sin notas}"
+  print_kv "Origen no sensible" "$SNAPSHOT_ORIGIN_NONSENSITIVE"
+  print_kv "Origen sensible" "$SNAPSHOT_ORIGIN_SENSITIVE"
+  print_kv "Local no sensible" "$(color_status_text "$RECORD_LOCAL_NONSENSITIVE_STATUS")"
+  print_kv "GitHub no sensible" "$(color_status_text "$RECORD_GITHUB_NONSENSITIVE_STATUS")"
+  print_kv "Local sensible" "$(color_status_text "$RECORD_LOCAL_SENSITIVE_STATUS")"
+  print_kv "Drive sensible" "$(color_status_text "$RECORD_DRIVE_SENSITIVE_STATUS")"
+  print_kv "Manifiesto" "${RECORD_MANIFEST_PATH:-no disponible}"
+}
+
+scope_versions_menu() {
+  local scope="$1"
+  while true; do
+    header "Custodio > Restauraciones y versiones > $(scope_label "$scope")"
+    print_scope_status_block "$scope"
+    load_scope_state "$scope"
+    print_kv "Resguardo pre-cambio" "${SCOPE_PRECHANGE_SNAPSHOT_ID:-ninguno}"
+    printf '\n%s\n' "$(subtle_text 'Este menu sirve para actuar sobre versiones. Para solo inspeccionar historial y pendientes, usa Catalogo e inspeccion.')"
+    choice="$(menu_select "Versiones $(scope_label "$scope")" \
+      "Ver snapshots disponibles" \
+      "Desplegar version para prueba (completa)" \
+      "Desplegar version para prueba (solo no sensible)" \
+      "Confirmar la desplegada como referencia estable" \
+      "Volver al estado actual vivo previo" \
+      "Volver a una version especifica" \
+      "Ver manifiesto/detalles de una version" \
+      "Volver")" || return 0
+    case "$choice" in
+      1)
+        header "Custodio > Restauraciones y versiones > Snapshots disponibles"
+        local listed="no" snapshot_id
+        while read -r snapshot_id; do
+          [ -n "$snapshot_id" ] || continue
+          print_snapshot_catalog_entry "$scope" "$snapshot_id"
+          listed="yes"
+        done < <(list_scope_snapshots "$scope")
+        [ "$listed" = "yes" ] || printf '%s\n' "$(subtle_text 'No hay snapshots catalogados.')"
+        press_enter
+        ;;
+      2)
+        local snap_full
+        snap_full="$(choose_snapshot_for_scope "$scope")" || { press_enter; continue; }
+        if [ "$scope" != "openclaw-global" ] && [ "$(passphrase_status)" != "configurado_y_validado" ]; then
+          printf 'No se puede restaurar completo sin passphrase.\n'
+          press_enter
+          continue
+        fi
+        header "Custodio > Restauraciones y versiones > Confirmar despliegue completo"
+        printf '%s\n' "$(color_text '33' 'Se sobrescribira el ambito vivo y se intentara crear resguardo pre-cambio.')"
+        printf 'Version elegida: %s\n' "$snap_full"
+        if confirm "Desplegar version completa para prueba"; then
+          restore_scope_snapshot_live "$scope" "$snap_full" "full" "full"
+        fi
+        press_enter
+        ;;
+      3)
+        if [ "$scope" = "openclaw-global" ]; then
+          printf 'OpenClaw global no tiene restauracion solo no sensible.\n'
+          press_enter
+          continue
+        fi
+        local snap_ns
+        snap_ns="$(choose_snapshot_for_scope "$scope")" || { press_enter; continue; }
+        header "Custodio > Restauraciones y versiones > Confirmar despliegue no sensible"
+        printf '%s\n' "$(color_text '33' 'Se sobrescribira solo la capa no sensible viva.')"
+        printf 'Version elegida: %s\n' "$snap_ns"
+        if confirm "Desplegar version no sensible para prueba"; then
+          restore_scope_snapshot_live "$scope" "$snap_ns" "nonsensitive" "nonsensitive"
+        fi
+        press_enter
+        ;;
+      4)
+        if [ -n "$SCOPE_CURRENT_DEPLOYED_SNAPSHOT_ID" ]; then
+          confirm_scope_snapshot "$scope" "$SCOPE_CURRENT_DEPLOYED_SNAPSHOT_ID"
+          printf 'Version confirmada: %s\n' "$SCOPE_CURRENT_DEPLOYED_SNAPSHOT_ID"
+        else
+          printf 'No hay version desplegada para confirmar.\n'
+        fi
+        press_enter
+        ;;
+      5)
+        if [ -n "$SCOPE_PRECHANGE_SNAPSHOT_ID" ]; then
+          header "Custodio > Restauraciones y versiones > Volver al estado vivo previo"
+          printf 'Se restaurara el resguardo pre-cambio: %s\n' "$SCOPE_PRECHANGE_SNAPSHOT_ID"
+          if confirm "Volver al estado actual vivo previo"; then
+            return_scope_to_prechange "$scope"
+          fi
+        else
+          printf 'No hay resguardo pre-cambio disponible.\n'
+        fi
+        press_enter
+        ;;
+      6)
+        local snap_specific
+        snap_specific="$(choose_snapshot_for_scope "$scope")" || { press_enter; continue; }
+        header "Custodio > Restauraciones y versiones > Desplegar version especifica"
+        printf 'Version elegida: %s\n' "$snap_specific"
+        if confirm "Desplegar esa version especifica"; then
+          if [ "$scope" = "openclaw-global" ]; then
+            restore_scope_snapshot_live "$scope" "$snap_specific" "full" "full"
+          else
+            restore_scope_snapshot_live "$scope" "$snap_specific" "full" "full"
+          fi
+        fi
+        press_enter
+        ;;
+      7)
+        local snap_details
+        snap_details="$(choose_snapshot_for_scope "$scope")" || { press_enter; continue; }
+        show_record_details "$scope" "$snap_details"
+        press_enter
+        ;;
+      8) return 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+restores_menu() {
+  while true; do
+    header "Custodio > Restauraciones y versiones"
+    choice="$(menu_select "Restauraciones y versiones" \
+      "OpenClaw global" \
+      "Un agente" \
+      "Volver")" || return 0
+    case "$choice" in
+      1) scope_versions_menu "openclaw-global" ;;
+      2)
+        local agent_id
+        agent_id="$(choose_agent)" || { press_enter; continue; }
+        scope_versions_menu "agent/$agent_id"
+        ;;
+      3) return 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+report_catalog_menu() {
+  while true; do
+    header "Custodio > Catalogo e inspeccion"
+    printf '%s\n' "$(subtle_text 'Este menu sirve para inspeccionar historial, pendientes y detalles. No despliega ni restaura versiones.')"
+    choice="$(menu_select "Catalogo e inspeccion" \
+      "Ver catalogo de OpenClaw global" \
+      "Ver catalogo por agente" \
+      "Ver salvaguardas pre-cambio" \
+      "Ver ultimos errores" \
+      "Exportar resumen" \
+      "Volver")" || return 0
+    case "$choice" in
+      1)
+        header "Custodio > Catalogo e inspeccion > OpenClaw global"
+        local listed="no" snapshot_id
+        while read -r snapshot_id; do
+          [ -n "$snapshot_id" ] || continue
+          print_snapshot_catalog_entry "openclaw-global" "$snapshot_id"
+          listed="yes"
+        done < <(list_scope_snapshots "openclaw-global")
+        [ "$listed" = "yes" ] || printf '%s\n' "$(subtle_text 'No hay snapshots catalogados.')"
+        press_enter
+        ;;
+      2)
+        local agent_id
+        agent_id="$(choose_agent)" || { press_enter; continue; }
+        header "Custodio > Catalogo e inspeccion > Agente > $agent_id"
+        listed="no"
+        while read -r snapshot_id; do
+          [ -n "$snapshot_id" ] || continue
+          print_snapshot_catalog_entry "agent/$agent_id" "$snapshot_id"
+          listed="yes"
+        done < <(list_scope_snapshots "agent/$agent_id")
+        [ "$listed" = "yes" ] || printf '%s\n' "$(subtle_text 'No hay snapshots catalogados.')"
+        press_enter
+        ;;
+      3)
+        header "Custodio > Catalogo e inspeccion > Salvaguardas pre-cambio"
+        local found="no"
+        find "$CATALOG_DIR" -type f -name '*.env' -print | while read -r file; do
+          # shellcheck disable=SC1090
+          source "$file"
+          if [ "${RECORD_IS_PRECHANGE_SAFEGUARD:-no}" = "yes" ]; then
+            printf '  • %s :: %s\n' "$(format_scope_name "$RECORD_SCOPE_ID")" "$RECORD_SNAPSHOT_ID"
+          fi
+        done
+        press_enter
+        ;;
+      4)
+        header "Custodio > Catalogo e inspeccion > Ultimos errores y pendientes"
+        local any_pending="no"
+        find "$SCOPES_DIR" -type f -name '*.env' -print | while read -r file; do
+          # shellcheck disable=SC1090
+          source "$file"
+          if [ -n "${SCOPE_PENDING_UPLOADS:-}" ]; then
+            printf '  • %s :: %s\n' "$(format_scope_name "$(basename "$file" .env | tr '__' '/')" )" "$(format_pending_uploads "$SCOPE_PENDING_UPLOADS")"
+          fi
+        done
+        press_enter
+        ;;
+      5)
+        local summary_file="$STATE_ROOT/latest-summary.txt"
+        {
+          printf 'Resumen Custodio %s\n\n' "$(now_iso)"
+          show_status_general
+        } >"$summary_file"
+        printf 'Resumen exportado en %s\n' "$summary_file"
+        press_enter
+        ;;
+      6) return 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+wizard_help_menu() {
+  header "Custodio > Ayuda"
+  section "Backends y capas"
+  print_kv "GitHub" "guarda la capa no sensible y evolutiva"
+  print_kv "Drive" "guarda la capa sensible y operativa cifrada"
+  print_kv "Pre-cambio" "salvaguarda local de rollback; no es backup remoto normal"
+
+  section "Lectura rapida de estados"
+  print_kv "Estado actual vivo" "lo que estas usando ahora mismo"
+  print_kv "Ultimo backup" "ultima copia creada"
+  print_kv "Ultima version restaurable" "la mas nueva recuperable"
+  print_kv "Version confirmada" "referencia estable marcada manualmente"
+
+  section "Configuracion rapida"
+  print_kv "GitHub y Drive" "se configuran desde el menu Configuracion"
+  print_kv "Secretos" "viven en Docker/env"
+  print_kv "Passphrase" "rota con cuidado; snapshots viejos pueden requerir la anterior"
+  print_kv "Purgas remotas" "estan en Configuracion > GitHub/Drive > Borrar todo el contenido remoto"
+
+  section "Comandos utiles"
+  printf '  • custodio --help\n'
+  printf '  • custodio status\n'
+  printf '  • custodio wizard\n'
+  printf '  • custodio drive-check\n'
+
+  section "Documentacion local"
+  printf '  • docs/ESPECIFICACION_CUSTODIO_WIZARD.md\n'
+  printf '  • docs/PAQUETE_CUSTODIO.md\n'
+
+  section "Navegacion"
+  printf '  • flechas arriba/abajo y Enter\n'
+  printf '  • modo numerico si la terminal no soporta modo interactivo\n'
+  printf '  • CUSTODIO_COLOR=always para forzar color si hace falta\n'
+  press_enter
+}
+
+wizard_loop() {
+  load_config
+  while true; do
+    header "Custodio > Menu principal"
+    choice="$(menu_select "Custodio - wizard" \
+      "Ver estado general" \
+      "Configuracion" \
+      "Backups" \
+      "Restauraciones y versiones" \
+      "Catalogo e inspeccion" \
+      "Ayuda" \
+      "Salir")" || exit 0
+    case "$choice" in
+      1) show_status_general; press_enter ;;
+      2) configuration_menu ;;
+      3) backups_menu ;;
+      4) restores_menu ;;
+      5) report_catalog_menu ;;
+      6) wizard_help_menu ;;
+      7) exit 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+main() {
+  local cmd="${1:-wizard}"
+  case "$cmd" in
+    help|-h|--help)
+      print_help
+      ;;
+    wizard|"")
+      initialize_runtime "wizard"
+      wizard_loop
+      ;;
+    status)
+      initialize_runtime "quiet"
+      show_status_general
+      ;;
+    *)
+      print_help
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"

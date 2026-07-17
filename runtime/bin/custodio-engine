@@ -1,0 +1,1130 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+OPENCLAW_ROOT="${OPENCLAW_ROOT:-/home/node/.openclaw}"
+EMERGENCY_ROOT="${EMERGENCY_ROOT:-$WORKSPACE_ROOT/emergency}"
+LOCAL_ROOT="$EMERGENCY_ROOT/local"
+RESTORE_ROOT="$EMERGENCY_ROOT/restores"
+TMP_ROOT="$EMERGENCY_ROOT/tmp"
+GITHUB_MIRROR="$EMERGENCY_ROOT/github-mirror"
+RCLONE_BIN="${CUSTODIO_RCLONE_BIN:-$WORKSPACE_ROOT/vendor/rclone/current/rclone}"
+STATE_CONFIG_FILE="$WORKSPACE_ROOT/emergency/state/config.env"
+
+DEFAULT_GITHUB_BRANCH="${CUSTODIO_GITHUB_BRANCH:-main}"
+ENV_PREFIXES_DEFAULT="OPENCLAW_,OPENAI_,HTTP_API_BOT_,CUSTODIO_,GITHUB_,GOOGLE_,TELEGRAM_"
+ENV_PREFIXES="${CUSTODIO_BACKUP_ENV_PREFIXES:-$ENV_PREFIXES_DEFAULT}"
+ENV_NAMES="${CUSTODIO_BACKUP_ENV_NAMES:-}"
+NONSENSITIVE_INCLUDE_DEFAULT="AGENTS.md,HEARTBEAT.md,IDENTITY.md,MEMORY.md,SOUL.md,TOOLS.md,USER.md,CONFIG_INICIAL.md,*.md,*.txt,*.json,*.toml,*.yaml,*.yml,.gitignore,.editorconfig,bin/**,docs/**,skills/**,memory/**,exports/**,installer/**,templates/**,assets/**,references/**,prompts/**,emergency/state/**"
+NONSENSITIVE_EXCLUDE_DEFAULT=".git/**,.env,.env.*,*.sqlite,*.sqlite-*,*.sqlite.*,*.db,*.key,*.pem,*.enc,*secret*,*token*,*credential*,*oauth*,node_modules/**,__pycache__/**,vendor/**,dist/**,emergency/**,*.tgz,*.tar.gz"
+NONSENSITIVE_INCLUDE_LEGACY="docs,skills,memory,exports,*.md"
+NONSENSITIVE_EXCLUDE_LEGACY=".git,.env,.env.*,*.sqlite,*.db,*secret*,*token*,*credential*,*oauth*,node_modules,__pycache__"
+NONSENSITIVE_INCLUDE_PRE_BUNDLE_FIX="AGENTS.md,HEARTBEAT.md,IDENTITY.md,MEMORY.md,SOUL.md,TOOLS.md,USER.md,CONFIG_INICIAL.md,*.md,*.txt,*.json,*.toml,*.yaml,*.yml,.gitignore,.editorconfig,bin/**,docs/**,skills/**,memory/**,exports/**,installer/**,templates/**,assets/**,references/**,prompts/**,dist/custodio-docker-package-*.tar.gz,emergency/state/**"
+SENSITIVE_AGENT_EXCLUDE_DEFAULT="agents/*/agent/codex-home/.tmp,agents/*/agent/codex-home/cache,agents/*/agent/codex-home/tmp,agents/*/agent/codex-home/shell_snapshots,agents/*/agent/codex-home/sessions,agents/*/agent/codex-home/logs_2.sqlite,agents/*/agent/codex-home/*.sqlite-wal,agents/*/agent/codex-home/*.sqlite-shm,agents/*/agent/*.sqlite-wal,agents/*/agent/*.sqlite-shm,agents/*/sessions/.usage-cost-cache.json,agents/*/sessions/*.jsonl,agents/*/sessions/*.trajectory.jsonl,agents/*/sessions/*.trajectory-path.json,agents/*/sessions/*.reset.*,agents/*/sessions/skills-prompts"
+SENSITIVE_OPENCLAW_EXCLUDE_DEFAULT="state/*.sqlite-wal,state/*.sqlite-shm"
+
+mkdir -p "$LOCAL_ROOT" "$RESTORE_ROOT" "$TMP_ROOT"
+
+timestamp_utc() {
+  date -u +"%Y%m%dT%H%M%SZ"
+}
+
+log() {
+  printf '[custodio-engine] %s\n' "$*"
+}
+
+die() {
+  printf '[custodio-engine] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Interfaz tecnica interna de Custodio
+
+Uso:
+  custodio-engine backup openclaw
+  custodio-engine backup general
+  custodio-engine backup agent <agent_id>
+  custodio-engine backup nonsensitive all
+  custodio-engine backup nonsensitive <agent_id>
+  custodio-engine backup sensitive openclaw
+  custodio-engine backup sensitive all
+  custodio-engine backup sensitive <agent_id>
+
+  custodio-engine push github <snapshot_id>
+  custodio-engine push drive openclaw <snapshot_id>
+  custodio-engine push drive all <snapshot_id>
+  custodio-engine push drive <agent_id> <snapshot_id>
+
+  custodio-engine fetch github <snapshot_id>
+  custodio-engine fetch drive openclaw <snapshot_id>
+  custodio-engine fetch drive <agent_id> <snapshot_id>
+
+  custodio-engine drive
+  custodio-engine drive-check
+  custodio-engine drive-vars
+  custodio-engine status
+
+  custodio-engine list all
+  custodio-engine list nonsensitive
+  custodio-engine list openclaw
+  custodio-engine list sensitive
+  custodio-engine list sensitive <agent_id>
+
+  custodio-engine restore openclaw <snapshot_id> [--apply-live]
+  custodio-engine restore agent-nonsensitive <agent_id> <snapshot_id> [--apply-live]
+  custodio-engine restore agent-full <agent_id> <snapshot_id> [--apply-live]
+
+Variables esperadas:
+  CUSTODIO_GITHUB_REPO
+  CUSTODIO_GITHUB_TOKEN
+  CUSTODIO_BACKUP_PASSPHRASE
+  CUSTODIO_DRIVE_TARGET
+
+Interfaz humana principal:
+  custodio wizard
+EOF
+}
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || die "falta el comando requerido: $1"
+}
+
+require_passphrase() {
+  [ -n "${CUSTODIO_BACKUP_PASSPHRASE:-}" ] || die "falta CUSTODIO_BACKUP_PASSPHRASE para cifrar o descifrar"
+}
+
+list_agent_ids() {
+  find "$OPENCLAW_ROOT/agents" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+}
+
+workspace_for_agent() {
+  local agent_id="$1"
+  local candidate
+
+  if [ "$agent_id" = "main" ] && [ -d "$OPENCLAW_ROOT/workspace" ]; then
+    printf '%s\n' "$OPENCLAW_ROOT/workspace"
+    return 0
+  fi
+
+  candidate="$OPENCLAW_ROOT/workspace-$agent_id"
+  if [ -d "$candidate" ]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+
+  die "no encontre workspace para el agente: $agent_id"
+}
+
+agent_dir_for_agent() {
+  local agent_id="$1"
+  local candidate="$OPENCLAW_ROOT/agents/$agent_id/agent"
+  [ -d "$candidate" ] || die "no encontre agentDir para el agente: $agent_id"
+  printf '%s\n' "$candidate"
+}
+
+sessions_dir_for_agent() {
+  local agent_id="$1"
+  local candidate="$OPENCLAW_ROOT/agents/$agent_id/sessions"
+  [ -d "$candidate" ] || die "no encontre sessions para el agente: $agent_id"
+  printf '%s\n' "$candidate"
+}
+
+copy_tree_with_excludes() {
+  local source_dir="$1"
+  local dest_dir="$2"
+  shift 2
+
+  mkdir -p "$dest_dir"
+  tar -C "$source_dir" "$@" -cf - . | tar -C "$dest_dir" -xf -
+}
+
+write_manifest() {
+  local manifest_path="$1"
+  shift
+  {
+    printf 'created_at=%s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+    for line in "$@"; do
+      printf '%s\n' "$line"
+    done
+  } >"$manifest_path"
+}
+
+export_env_file() {
+  local output_path="$1"
+  local prefixes_csv="$ENV_PREFIXES"
+  local names_csv="$ENV_NAMES"
+
+  : >"$output_path"
+  env | sort | while IFS='=' read -r name value; do
+    local include=0
+    local item
+
+    if [ "$name" = "CUSTODIO_BACKUP_PASSPHRASE" ]; then
+      continue
+    fi
+
+    IFS=',' read -r -a exact_names <<<"$names_csv"
+    for item in "${exact_names[@]}"; do
+      [ -n "$item" ] || continue
+      if [ "$name" = "$item" ]; then
+        include=1
+        break
+      fi
+    done
+
+    if [ "$include" -eq 0 ]; then
+      IFS=',' read -r -a prefixes <<<"$prefixes_csv"
+      for item in "${prefixes[@]}"; do
+        [ -n "$item" ] || continue
+        case "$name" in
+          "$item"*)
+            include=1
+            break
+            ;;
+        esac
+      done
+    fi
+
+    if [ "$include" -eq 1 ]; then
+      printf '%s=%s\n' "$name" "$value" >>"$output_path"
+    fi
+  done
+}
+
+encrypt_tar_from_root() {
+  local root_dir="$1"
+  local encrypted_path="$2"
+  shift 2
+  local tmp_tar="$TMP_ROOT/$(basename "$encrypted_path").tar.gz"
+
+  require_command tar
+  require_command gzip
+  require_command openssl
+  require_passphrase
+
+  rm -f "$tmp_tar" "$encrypted_path"
+  tar -C "$root_dir" -czf "$tmp_tar" "$@"
+  openssl enc -aes-256-cbc -pbkdf2 -salt \
+    -in "$tmp_tar" \
+    -out "$encrypted_path" \
+    -pass env:CUSTODIO_BACKUP_PASSPHRASE >/dev/null 2>&1
+  rm -f "$tmp_tar"
+}
+
+encrypt_tar_from_root_with_excludes() {
+  local root_dir="$1"
+  local encrypted_path="$2"
+  local excludes_csv="$3"
+  shift 3
+  local tmp_tar="$TMP_ROOT/$(basename "$encrypted_path").tar.gz"
+  local item
+  local rule
+  local -a tar_args=()
+
+  require_command tar
+  require_command gzip
+  require_command openssl
+  require_passphrase
+
+  rm -f "$tmp_tar" "$encrypted_path"
+
+  IFS=',' read -r -a tar_args <<<""
+  IFS=',' read -r -a excludes <<<"$excludes_csv"
+  for rule in "${excludes[@]}"; do
+    rule="$(printf '%s' "$rule" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    [ -n "$rule" ] || continue
+    tar_args+=("--exclude=$rule")
+  done
+  for item in "$@"; do
+    tar_args+=("$item")
+  done
+
+  tar -C "$root_dir" -czf "$tmp_tar" "${tar_args[@]}"
+  openssl enc -aes-256-cbc -pbkdf2 -salt \
+    -in "$tmp_tar" \
+    -out "$encrypted_path" \
+    -pass env:CUSTODIO_BACKUP_PASSPHRASE >/dev/null 2>&1
+  rm -f "$tmp_tar"
+}
+
+resolve_latest_snapshot_dir() {
+  local parent_dir="$1"
+  [ -d "$parent_dir" ] || die "no existe directorio de snapshots: $parent_dir"
+  local latest
+  latest="$(find "$parent_dir" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | tail -n 1)"
+  [ -n "$latest" ] || die "no hay snapshots disponibles en: $parent_dir"
+  printf '%s\n' "$latest"
+}
+
+maybe_live_restore() {
+  local source_path="$1"
+  local live_path="$2"
+  local apply_live="$3"
+
+  if [ "$apply_live" != "yes" ]; then
+    log "restauracion preparada en staging: $source_path"
+    return 0
+  fi
+
+  local backup_id
+  local preapply_dir
+
+  backup_id="$(timestamp_utc)"
+  preapply_dir="$RESTORE_ROOT/preapply-$backup_id"
+  mkdir -p "$preapply_dir"
+
+  if [ -e "$live_path" ]; then
+    mkdir -p "$(dirname "$preapply_dir/$live_path")"
+    cp -a "$live_path" "$preapply_dir/$live_path"
+  fi
+
+  rm -rf "$live_path"
+  mkdir -p "$(dirname "$live_path")"
+  cp -a "$source_path" "$live_path"
+  log "restauracion aplicada en vivo sobre $live_path"
+  log "respaldo previo guardado en $preapply_dir"
+}
+
+rclone_bin() {
+  if [ -x "$RCLONE_BIN" ]; then
+    printf '%s\n' "$RCLONE_BIN"
+    return 0
+  fi
+  if command -v rclone >/dev/null 2>&1; then
+    command -v rclone
+    return 0
+  fi
+  die "no hay rclone disponible"
+}
+
+load_nonsensitive_rules() {
+  NONSENSITIVE_INCLUDE_RULES="$NONSENSITIVE_INCLUDE_DEFAULT"
+  NONSENSITIVE_EXCLUDE_RULES="$NONSENSITIVE_EXCLUDE_DEFAULT"
+
+  if [ -f "$STATE_CONFIG_FILE" ]; then
+    # shellcheck disable=SC1090
+    source "$STATE_CONFIG_FILE"
+  fi
+
+  if [ -n "${CONFIG_NONSENSITIVE_INCLUDE_RULES:-}" ]; then
+    NONSENSITIVE_INCLUDE_RULES="$CONFIG_NONSENSITIVE_INCLUDE_RULES"
+  fi
+  if [ -n "${CONFIG_NONSENSITIVE_EXCLUDE_RULES:-}" ]; then
+    NONSENSITIVE_EXCLUDE_RULES="$CONFIG_NONSENSITIVE_EXCLUDE_RULES"
+  fi
+
+  if [ "$NONSENSITIVE_INCLUDE_RULES" = "$NONSENSITIVE_INCLUDE_LEGACY" ] || [ "$NONSENSITIVE_INCLUDE_RULES" = "$NONSENSITIVE_INCLUDE_PRE_BUNDLE_FIX" ]; then
+    NONSENSITIVE_INCLUDE_RULES="$NONSENSITIVE_INCLUDE_DEFAULT"
+  fi
+  if [ "$NONSENSITIVE_EXCLUDE_RULES" = "$NONSENSITIVE_EXCLUDE_LEGACY" ]; then
+    NONSENSITIVE_EXCLUDE_RULES="$NONSENSITIVE_EXCLUDE_DEFAULT"
+  fi
+  NONSENSITIVE_INCLUDE_RULES="$(printf '%s' "$NONSENSITIVE_INCLUDE_RULES" | sed \
+    -e 's#dist/custodio-docker-package-\*\.tar\.gz,##g' \
+    -e 's#,dist/custodio-docker-package-\*\.tar\.gz##g' \
+    -e 's#dist/custodio-docker-package-\*\.tar\.gz##g' \
+    -e 's/,,*/,/g' \
+    -e 's/^,//' \
+    -e 's/,$//')"
+}
+
+path_matches_rule_csv() {
+  local path="$1"
+  local csv="$2"
+  local basename_path
+  local rule
+  basename_path="$(basename "$path")"
+  IFS=',' read -r -a rules <<<"$csv"
+  for rule in "${rules[@]}"; do
+    rule="$(printf '%s' "$rule" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    [ -n "$rule" ] || continue
+    if [[ "$rule" == *"/"* ]]; then
+      case "$path" in
+        $rule) return 0 ;;
+      esac
+    else
+      if [[ "$path" != *"/"* ]]; then
+        case "$basename_path" in
+          $rule) return 0 ;;
+        esac
+      fi
+    fi
+  done
+  return 1
+}
+
+should_include_workspace_relpath() {
+  local relpath="$1"
+  load_nonsensitive_rules
+
+  if path_matches_rule_csv "$relpath" "$NONSENSITIVE_INCLUDE_RULES"; then
+    return 0
+  fi
+
+  if path_matches_rule_csv "$relpath" "$NONSENSITIVE_EXCLUDE_RULES"; then
+    return 1
+  fi
+
+  return 1
+}
+
+directory_has_included_descendants() {
+  local dirname="$1"
+  load_nonsensitive_rules
+  local rule
+  IFS=',' read -r -a rules <<<"$NONSENSITIVE_INCLUDE_RULES"
+  for rule in "${rules[@]}"; do
+    rule="$(printf '%s' "$rule" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    [ -n "$rule" ] || continue
+    if [[ "$rule" == "$dirname/"* ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+included_start_paths_for_topdir() {
+  local dirname="$1"
+  load_nonsensitive_rules
+  local rule subpath start_path prefix wildcard_prefix
+  IFS=',' read -r -a rules <<<"$NONSENSITIVE_INCLUDE_RULES"
+  for rule in "${rules[@]}"; do
+    rule="$(printf '%s' "$rule" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    [ -n "$rule" ] || continue
+    [[ "$rule" == "$dirname/"* ]] || continue
+
+    subpath="${rule#"$dirname"/}"
+    if [[ "$subpath" != *"*"* && "$subpath" != *"?"* && "$subpath" != *"["* ]]; then
+      start_path="$dirname/$subpath"
+    else
+      wildcard_prefix="$(printf '%s' "$subpath" | sed 's/[][?*].*$//')"
+      wildcard_prefix="${wildcard_prefix%/}"
+      if [ "$subpath" = "**" ] || [ "$subpath" = "**/" ]; then
+        start_path="$dirname"
+      elif [ -z "$wildcard_prefix" ] || [[ "$wildcard_prefix" != *"/"* ]]; then
+        start_path="$dirname/."
+      else
+        start_path="$dirname/${wildcard_prefix%/*}"
+      fi
+    fi
+    printf '%s\n' "$start_path"
+  done | sort -u
+}
+
+backup_nonsensitive_workspace() {
+  local workspace_path="$1"
+  local snapshot_root="$2"
+  local workspace_name
+  workspace_name="$(basename "$workspace_path")"
+  local dest_root="$snapshot_root/$workspace_name"
+  local relpath copied_count=0
+  local entry base_name
+
+  mkdir -p "$dest_root"
+
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    base_name="$(basename "$entry")"
+
+    if [ -f "$entry" ] || [ -L "$entry" ]; then
+      relpath="$base_name"
+      if should_include_workspace_relpath "$relpath"; then
+        mkdir -p "$dest_root/$(dirname "$relpath")"
+        cp -a "$workspace_path/$relpath" "$dest_root/$relpath"
+        copied_count=$((copied_count + 1))
+      fi
+      continue
+    fi
+
+    if [ -d "$entry" ] && directory_has_included_descendants "$base_name"; then
+      while IFS= read -r start_path; do
+        [ -n "$start_path" ] || continue
+        if [[ "$start_path" == */. ]]; then
+          start_path="${start_path%/.}"
+          while IFS= read -r relpath; do
+            [ -n "$relpath" ] || continue
+            if should_include_workspace_relpath "$relpath"; then
+              mkdir -p "$dest_root/$(dirname "$relpath")"
+              cp -a "$workspace_path/$relpath" "$dest_root/$relpath"
+              copied_count=$((copied_count + 1))
+            fi
+          done < <(find "$workspace_path/$start_path" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) -printf '%P\n' | sed "s#^#$start_path/#" | sort)
+          continue
+        fi
+        if [ -f "$workspace_path/$start_path" ] || [ -L "$workspace_path/$start_path" ]; then
+          relpath="$start_path"
+          if should_include_workspace_relpath "$relpath"; then
+            mkdir -p "$dest_root/$(dirname "$relpath")"
+            cp -a "$workspace_path/$relpath" "$dest_root/$relpath"
+            copied_count=$((copied_count + 1))
+          fi
+          continue
+        fi
+        [ -d "$workspace_path/$start_path" ] || continue
+        while IFS= read -r relpath; do
+          [ -n "$relpath" ] || continue
+          if should_include_workspace_relpath "$relpath"; then
+            mkdir -p "$dest_root/$(dirname "$relpath")"
+            cp -a "$workspace_path/$relpath" "$dest_root/$relpath"
+            copied_count=$((copied_count + 1))
+          fi
+        done < <(find "$workspace_path/$start_path" \( -type f -o -type l \) -printf '%P\n' | sed "s#^#$start_path/#" | sort)
+      done < <(included_start_paths_for_topdir "$base_name")
+    fi
+  done < <(find "$workspace_path" -mindepth 1 -maxdepth 1 \( -type f -o -type l -o -type d \) | sort)
+
+  printf 'workspace=%s\nfiles=%s\n' "$workspace_name" "$copied_count" >"$dest_root/.custodio-nonsensitive-manifest"
+}
+
+backup_nonsensitive_all() {
+  local snapshot_id="$1"
+  local snapshot_root="$LOCAL_ROOT/nonsensitive/$snapshot_id"
+  local agent_id
+  local workspace_path
+
+  mkdir -p "$snapshot_root"
+  for agent_id in $(list_agent_ids); do
+    workspace_path="$(workspace_for_agent "$agent_id")"
+    backup_nonsensitive_workspace "$workspace_path" "$snapshot_root"
+  done
+
+  write_manifest "$snapshot_root/manifest.txt" \
+    "kind=nonsensitive_all" \
+    "snapshot_id=$snapshot_id" \
+    "scope=all_agents"
+  log "snapshot no sensible local creado en $snapshot_root"
+}
+
+backup_nonsensitive_agent() {
+  local snapshot_id="$1"
+  local agent_id="$2"
+  local snapshot_root="$LOCAL_ROOT/nonsensitive/$snapshot_id"
+  local workspace_path
+
+  workspace_path="$(workspace_for_agent "$agent_id")"
+  mkdir -p "$snapshot_root"
+  backup_nonsensitive_workspace "$workspace_path" "$snapshot_root"
+  write_manifest "$snapshot_root/manifest.txt" \
+    "kind=nonsensitive_agent" \
+    "snapshot_id=$snapshot_id" \
+    "agent_id=$agent_id"
+  log "snapshot no sensible del agente $agent_id creado en $snapshot_root"
+}
+
+backup_openclaw_sensitive() {
+  local snapshot_id="$1"
+  local snapshot_root="$LOCAL_ROOT/openclaw/$snapshot_id"
+  local encrypted_path="$snapshot_root/openclaw-global.tar.gz.enc"
+  local sensitive_excludes="$SENSITIVE_OPENCLAW_EXCLUDE_DEFAULT"
+
+  mkdir -p "$snapshot_root"
+  encrypt_tar_from_root_with_excludes "$OPENCLAW_ROOT" "$encrypted_path" "$sensitive_excludes" \
+    credentials \
+    devices \
+    identity \
+    logs \
+    media \
+    plugin-skills \
+    skill-workshop \
+    state \
+    workspace-attestations \
+    openclaw.json \
+    openclaw.json.last-good \
+    openclaw.json.bak \
+    openclaw.json.bak.1 \
+    openclaw.json.bak.2 \
+    openclaw.json.bak.3 \
+    openclaw.json.bak.4
+
+  write_manifest "$snapshot_root/manifest.txt" \
+    "kind=openclaw_sensitive" \
+    "snapshot_id=$snapshot_id" \
+    "bundle=$(basename "$encrypted_path")"
+  log "snapshot sensible de OpenClaw creado en $snapshot_root"
+}
+
+backup_agent_sensitive() {
+  local snapshot_id="$1"
+  local agent_id="$2"
+  local snapshot_root="$LOCAL_ROOT/sensitive/$agent_id/$snapshot_id"
+  local encrypted_path="$snapshot_root/$agent_id-full.tar.gz.enc"
+  local env_export_dir="$TMP_ROOT/env-$snapshot_id-$agent_id"
+  local sensitive_excludes="$SENSITIVE_AGENT_EXCLUDE_DEFAULT"
+
+  mkdir -p "$snapshot_root" "$env_export_dir/agents/$agent_id"
+  export_env_file "$env_export_dir/agents/$agent_id/runtime-env.txt"
+
+  encrypt_tar_from_root_with_excludes "$OPENCLAW_ROOT" "$encrypted_path" "$sensitive_excludes" \
+    "agents/$agent_id/agent" \
+    "agents/$agent_id/sessions"
+
+  local env_bundle="$snapshot_root/$agent_id-env.tar.gz.enc"
+  encrypt_tar_from_root "$env_export_dir" "$env_bundle" "agents/$agent_id/runtime-env.txt"
+  rm -rf "$env_export_dir"
+
+  write_manifest "$snapshot_root/manifest.txt" \
+    "kind=agent_sensitive" \
+    "snapshot_id=$snapshot_id" \
+    "agent_id=$agent_id" \
+    "bundle=$(basename "$encrypted_path")" \
+    "env_bundle=$(basename "$env_bundle")"
+  log "snapshot sensible del agente $agent_id creado en $snapshot_root"
+}
+
+backup_sensitive_all() {
+  local snapshot_id="$1"
+  local agent_id
+
+  backup_openclaw_sensitive "$snapshot_id"
+  for agent_id in $(list_agent_ids); do
+    backup_agent_sensitive "$snapshot_id" "$agent_id"
+  done
+}
+
+github_repo_url() {
+  [ -n "${CUSTODIO_GITHUB_REPO:-}" ] || die "falta CUSTODIO_GITHUB_REPO"
+  [ -n "${CUSTODIO_GITHUB_TOKEN:-}" ] || die "falta CUSTODIO_GITHUB_TOKEN"
+  printf '%s\n' "$(printf '%s' "$CUSTODIO_GITHUB_REPO" | sed "s#https://#https://x-access-token:${CUSTODIO_GITHUB_TOKEN}@#")"
+}
+
+github_repo_parts() {
+  local repo_url="${CUSTODIO_GITHUB_REPO:-}"
+  repo_url="${repo_url%.git}"
+  if [[ "$repo_url" =~ ^https://github\.com/([^/]+)/([^/]+)$ ]]; then
+    printf '%s\n%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  else
+    return 1
+  fi
+}
+
+prepare_github_mirror() {
+  require_command git
+  local authed_repo
+  authed_repo="$(github_repo_url)"
+
+  rm -rf "$GITHUB_MIRROR"
+  git clone "$authed_repo" "$GITHUB_MIRROR" >/dev/null 2>&1
+
+  git -C "$GITHUB_MIRROR" config user.name "Custodio"
+  git -C "$GITHUB_MIRROR" config user.email "custodio@local.invalid"
+}
+
+push_snapshot_to_github() {
+  local snapshot_id="$1"
+  local source_dir="$LOCAL_ROOT/nonsensitive/$snapshot_id"
+  local repo_snapshot_dir
+  local bundle_tmp
+
+  [ -d "$source_dir" ] || die "no existe snapshot no sensible local: $source_dir"
+  require_command tar
+  prepare_github_mirror
+
+  repo_snapshot_dir="$GITHUB_MIRROR/snapshots/$snapshot_id"
+  rm -rf "$repo_snapshot_dir" "$GITHUB_MIRROR/latest"
+  mkdir -p "$repo_snapshot_dir"
+  cp -a "$source_dir/." "$repo_snapshot_dir/"
+  bundle_tmp="$TMP_ROOT/github-snapshot-$snapshot_id.tar.gz"
+  rm -f "$bundle_tmp"
+  tar -C "$source_dir" -czf "$bundle_tmp" .
+  mv "$bundle_tmp" "$repo_snapshot_dir/snapshot.tar.gz"
+  cp -a "$repo_snapshot_dir" "$GITHUB_MIRROR/latest"
+
+  (
+    cd "$GITHUB_MIRROR"
+    git add snapshots latest
+    if git diff --cached --quiet; then
+      log "GitHub ya estaba alineado para el snapshot $snapshot_id"
+    else
+      git commit -m "Custodio snapshot $snapshot_id" >/dev/null 2>&1
+      git push origin HEAD:"$DEFAULT_GITHUB_BRANCH" >/dev/null 2>&1
+      log "snapshot $snapshot_id enviado a GitHub"
+    fi
+  )
+}
+
+fetch_snapshot_from_github() {
+  local snapshot_id="$1"
+  local repo_snapshot_dir="$GITHUB_MIRROR/snapshots/$snapshot_id"
+  local local_dir="$LOCAL_ROOT/nonsensitive/$snapshot_id"
+  local owner repo branch bundle_meta download_url tmp_bundle
+
+  require_command tar
+  branch="$(github_branch)"
+  mapfile -t _repo_parts < <(github_repo_parts)
+  owner="${_repo_parts[0]:-}"
+  repo="${_repo_parts[1]:-}"
+
+  if [ -n "$owner" ] && [ -n "$repo" ]; then
+    bundle_meta="$(curl -fsSL \
+      -H "Authorization: Bearer ${CUSTODIO_GITHUB_TOKEN:-}" \
+      -H "Accept: application/vnd.github+json" \
+      "https://api.github.com/repos/$owner/$repo/contents/snapshots/$snapshot_id/snapshot.tar.gz?ref=$branch" 2>/dev/null || true)"
+    if [ -n "$bundle_meta" ]; then
+      download_url="$(printf '%s' "$bundle_meta" | node -e '
+let s="";
+process.stdin.on("data", d => s += d).on("end", () => {
+  try {
+    const obj = JSON.parse(s);
+    if (obj && obj.download_url) process.stdout.write(obj.download_url);
+  } catch (_) {}
+});')"
+      if [ -n "$download_url" ]; then
+        tmp_bundle="$TMP_ROOT/github-fetch-$snapshot_id.tar.gz"
+        rm -f "$tmp_bundle"
+        curl -fsSL \
+          -H "Authorization: Bearer ${CUSTODIO_GITHUB_TOKEN:-}" \
+          "$download_url" -o "$tmp_bundle"
+        rm -rf "$local_dir"
+        mkdir -p "$local_dir"
+        tar -C "$local_dir" -xzf "$tmp_bundle"
+        rm -f "$tmp_bundle"
+        log "snapshot $snapshot_id descargado desde GitHub bundle a $local_dir"
+        return 0
+      fi
+    fi
+  fi
+
+  prepare_github_mirror
+  [ -d "$repo_snapshot_dir" ] || die "no existe snapshot $snapshot_id en el repo GitHub configurado"
+  rm -rf "$local_dir"
+  mkdir -p "$local_dir"
+  cp -a "$repo_snapshot_dir/." "$local_dir/"
+  log "snapshot $snapshot_id descargado desde GitHub a $local_dir"
+}
+
+push_snapshot_to_drive() {
+  local scope="$1"
+  local snapshot_id="$2"
+
+  [ -n "${CUSTODIO_DRIVE_TARGET:-}" ] || die "falta CUSTODIO_DRIVE_TARGET"
+  local rclone_cmd
+  rclone_cmd="$(rclone_bin)"
+
+  local source_dir
+  case "$scope" in
+    openclaw)
+      source_dir="$LOCAL_ROOT/openclaw/$snapshot_id"
+      ;;
+    all)
+      source_dir="$LOCAL_ROOT"
+      ;;
+    *)
+      source_dir="$LOCAL_ROOT/sensitive/$scope/$snapshot_id"
+      ;;
+  esac
+
+  [ -e "$source_dir" ] || die "no existe contenido local para subir a Drive: $source_dir"
+  "$rclone_cmd" copy "$source_dir" "${CUSTODIO_DRIVE_TARGET%/}/$scope/$snapshot_id"
+  log "snapshot $snapshot_id del alcance $scope enviado a Drive"
+}
+
+fetch_snapshot_from_drive() {
+  local scope="$1"
+  local snapshot_id="$2"
+
+  [ -n "${CUSTODIO_DRIVE_TARGET:-}" ] || die "falta CUSTODIO_DRIVE_TARGET"
+  local rclone_cmd
+  rclone_cmd="$(rclone_bin)"
+
+  case "$scope" in
+    openclaw)
+      mkdir -p "$LOCAL_ROOT/openclaw/$snapshot_id"
+      "$rclone_cmd" copy "${CUSTODIO_DRIVE_TARGET%/}/openclaw/$snapshot_id" "$LOCAL_ROOT/openclaw/$snapshot_id"
+      ;;
+    *)
+      mkdir -p "$LOCAL_ROOT/sensitive/$scope/$snapshot_id"
+      "$rclone_cmd" copy "${CUSTODIO_DRIVE_TARGET%/}/$scope/$snapshot_id" "$LOCAL_ROOT/sensitive/$scope/$snapshot_id"
+      ;;
+  esac
+  log "snapshot $snapshot_id del alcance $scope descargado desde Drive"
+}
+
+drive_vars() {
+  cat <<'EOF'
+RCLONE_CONFIG_CUSTODIO_DRIVE_TYPE=drive
+RCLONE_CONFIG_CUSTODIO_DRIVE_TOKEN=<json completo del token>
+CUSTODIO_DRIVE_TARGET=custodio_drive:openclaw-backups
+CUSTODIO_BACKUP_PASSPHRASE=<frase larga y fuerte>
+EOF
+}
+
+drive_help() {
+  cat <<EOF
+Setup de Drive para Custodio
+
+Haz esto exactamente:
+
+1. Si no tienes \`rclone\` en Windows, instálalo en PowerShell con una de estas opciones:
+   - \`winget install Rclone.Rclone\`
+   - o descárgalo desde: https://rclone.org/downloads/
+
+2. Verifica en tu PowerShell local que quedó instalado:
+   rclone version
+
+3. En tu PowerShell local ejecuta:
+   rclone authorize "drive"
+
+4. Abre en tu navegador el link que te muestre ese comando.
+
+5. Inicia sesión con la cuenta de Google Drive que vayas a usar para Custodio.
+
+6. Autoriza y copia SOLO el JSON final del token.
+   - Copia desde la primera llave \`{\` hasta la última \`}\`.
+   - No copies texto extra, marcas ni explicaciones.
+
+7. En Docker guarda estas variables:
+$(drive_vars)
+
+   Valores literales:
+   - \`RCLONE_CONFIG_CUSTODIO_DRIVE_TYPE=drive\`
+   - \`CUSTODIO_DRIVE_TARGET=custodio_drive:openclaw-backups\`
+
+   Valor real tuyo:
+   - \`RCLONE_CONFIG_CUSTODIO_DRIVE_TOKEN=\` seguido del JSON completo en una sola línea
+
+8. En Google Drive crea una carpeta EXACTAMENTE con este nombre:
+   \`openclaw-backups\`
+   - Ese nombre debe coincidir con la parte final de \`CUSTODIO_DRIVE_TARGET\`.
+   - Si quieres usar otro nombre, cambia también \`CUSTODIO_DRIVE_TARGET\`.
+
+9. Reinicia el contenedor.
+
+10. En Docker verifica con:
+   $WORKSPACE_ROOT/custodio drive-check
+
+Notas:
+- Aqui no estamos tocando GitHub; GitHub ya esta listo.
+- Aqui solo estamos cerrando Google Drive.
+- El token se obtiene en tu PC local y se carga en Docker.
+- Si \`rclone version\` no responde, no sigas con la autorizacion todavia.
+- Si \`drive-check\` responde \`directory not found\`, normalmente falta crear la carpeta \`openclaw-backups\` en Drive.
+EOF
+}
+
+engine_status() {
+  local token_present="no"
+  local passphrase_present="no"
+  local github_repo_present="no"
+  local github_token_present="no"
+
+  [ -n "${RCLONE_CONFIG_CUSTODIO_DRIVE_TOKEN:-}" ] && token_present="si"
+  [ -n "${CUSTODIO_BACKUP_PASSPHRASE:-}" ] && passphrase_present="si"
+  [ -n "${CUSTODIO_GITHUB_REPO:-}" ] && github_repo_present="si"
+  [ -n "${CUSTODIO_GITHUB_TOKEN:-}" ] && github_token_present="si"
+
+  cat <<EOF
+Estado de Custodio
+
+- GitHub repo configurado: $github_repo_present
+- GitHub token configurado: $github_token_present
+- Passphrase de cifrado configurada: $passphrase_present
+- Token de Drive configurado: $token_present
+
+Comandos utiles:
+- Ver guia de Drive: $WORKSPACE_ROOT/custodio drive
+- Verificar Drive ya conectado: $WORKSPACE_ROOT/custodio drive-check
+- Ejecutar wizard general: $WORKSPACE_ROOT/custodio wizard
+EOF
+}
+
+drive_check() {
+  local rclone_cmd
+  rclone_cmd="$(rclone_bin)"
+  [ -n "${RCLONE_CONFIG_CUSTODIO_DRIVE_TYPE:-}" ] || die "falta RCLONE_CONFIG_CUSTODIO_DRIVE_TYPE=drive"
+  [ -n "${RCLONE_CONFIG_CUSTODIO_DRIVE_TOKEN:-}" ] || die "falta RCLONE_CONFIG_CUSTODIO_DRIVE_TOKEN"
+  [ -n "${CUSTODIO_DRIVE_TARGET:-}" ] || die "falta CUSTODIO_DRIVE_TARGET"
+  "$rclone_cmd" lsd "${CUSTODIO_DRIVE_TARGET%/}" | sed -n '1,20p'
+}
+
+restore_openclaw_snapshot() {
+  local snapshot_id="$1"
+  local apply_live="$2"
+  local snapshot_root="$LOCAL_ROOT/openclaw/$snapshot_id"
+  local encrypted_path="$snapshot_root/openclaw-global.tar.gz.enc"
+  local stage_dir="$RESTORE_ROOT/openclaw-$snapshot_id"
+  local tmp_tar="$TMP_ROOT/openclaw-$snapshot_id.tar.gz"
+
+  [ -f "$encrypted_path" ] || die "no existe snapshot de OpenClaw: $encrypted_path"
+  require_passphrase
+
+  rm -rf "$stage_dir"
+  mkdir -p "$stage_dir"
+  openssl enc -d -aes-256-cbc -pbkdf2 \
+    -in "$encrypted_path" \
+    -out "$tmp_tar" \
+    -pass env:CUSTODIO_BACKUP_PASSPHRASE >/dev/null 2>&1
+  tar -C "$stage_dir" -xzf "$tmp_tar"
+  rm -f "$tmp_tar"
+
+  if [ "$apply_live" = "yes" ]; then
+    local item
+    for item in "$stage_dir"/*; do
+      [ -e "$item" ] || continue
+      maybe_live_restore "$item" "$OPENCLAW_ROOT/$(basename "$item")" yes
+    done
+  else
+    log "snapshot de OpenClaw restaurado en staging: $stage_dir"
+  fi
+}
+
+restore_agent_nonsensitive() {
+  local agent_id="$1"
+  local snapshot_id="$2"
+  local apply_live="$3"
+  local workspace_path
+  local workspace_name
+  local snapshot_root="$LOCAL_ROOT/nonsensitive/$snapshot_id"
+  local stage_dir="$RESTORE_ROOT/$agent_id-nonsensitive-$snapshot_id"
+
+  workspace_path="$(workspace_for_agent "$agent_id")"
+  workspace_name="$(basename "$workspace_path")"
+  [ -d "$snapshot_root/$workspace_name" ] || die "no existe workspace no sensible del agente $agent_id en $snapshot_root"
+
+  rm -rf "$stage_dir"
+  mkdir -p "$stage_dir"
+  cp -a "$snapshot_root/$workspace_name" "$stage_dir/"
+  maybe_live_restore "$stage_dir/$workspace_name" "$workspace_path" "$apply_live"
+}
+
+restore_agent_sensitive() {
+  local agent_id="$1"
+  local snapshot_id="$2"
+  local apply_live="$3"
+  local snapshot_root="$LOCAL_ROOT/sensitive/$agent_id/$snapshot_id"
+  local encrypted_path="$snapshot_root/$agent_id-full.tar.gz.enc"
+  local env_bundle="$snapshot_root/$agent_id-env.tar.gz.enc"
+  local stage_dir="$RESTORE_ROOT/$agent_id-sensitive-$snapshot_id"
+  local tmp_tar="$TMP_ROOT/$agent_id-sensitive-$snapshot_id.tar.gz"
+  local tmp_env="$TMP_ROOT/$agent_id-env-$snapshot_id.tar.gz"
+
+  [ -f "$encrypted_path" ] || die "no existe bundle sensible del agente $agent_id"
+  require_passphrase
+
+  rm -rf "$stage_dir"
+  mkdir -p "$stage_dir"
+  openssl enc -d -aes-256-cbc -pbkdf2 \
+    -in "$encrypted_path" \
+    -out "$tmp_tar" \
+    -pass env:CUSTODIO_BACKUP_PASSPHRASE >/dev/null 2>&1
+  tar -C "$stage_dir" -xzf "$tmp_tar"
+  rm -f "$tmp_tar"
+
+  if [ -f "$env_bundle" ]; then
+    openssl enc -d -aes-256-cbc -pbkdf2 \
+      -in "$env_bundle" \
+      -out "$tmp_env" \
+      -pass env:CUSTODIO_BACKUP_PASSPHRASE >/dev/null 2>&1
+    tar -C "$stage_dir" -xzf "$tmp_env"
+    rm -f "$tmp_env"
+  fi
+
+  if [ "$apply_live" = "yes" ]; then
+    maybe_live_restore "$stage_dir/agents/$agent_id/agent" "$OPENCLAW_ROOT/agents/$agent_id/agent" yes
+    maybe_live_restore "$stage_dir/agents/$agent_id/sessions" "$OPENCLAW_ROOT/agents/$agent_id/sessions" yes
+  else
+    log "bundle sensible del agente $agent_id restaurado en staging: $stage_dir"
+  fi
+}
+
+restore_agent_full() {
+  local agent_id="$1"
+  local snapshot_id="$2"
+  local apply_live="$3"
+
+  restore_agent_nonsensitive "$agent_id" "$snapshot_id" "$apply_live"
+  restore_agent_sensitive "$agent_id" "$snapshot_id" "$apply_live"
+}
+
+list_snapshots() {
+  local scope="$1"
+  local agent_id="${2:-}"
+
+  case "$scope" in
+    all)
+      printf 'No sensible:\n'
+      find "$LOCAL_ROOT/nonsensitive" -mindepth 1 -maxdepth 1 -type d -printf '  %f\n' 2>/dev/null | sort || true
+      printf 'OpenClaw sensible:\n'
+      find "$LOCAL_ROOT/openclaw" -mindepth 1 -maxdepth 1 -type d -printf '  %f\n' 2>/dev/null | sort || true
+      printf 'Agentes sensibles:\n'
+      find "$LOCAL_ROOT/sensitive" -mindepth 2 -maxdepth 2 -type d -printf '  %P\n' 2>/dev/null | sort || true
+      ;;
+    nonsensitive)
+      find "$LOCAL_ROOT/nonsensitive" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort || true
+      ;;
+    openclaw)
+      find "$LOCAL_ROOT/openclaw" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort || true
+      ;;
+    sensitive)
+      if [ -n "$agent_id" ]; then
+        find "$LOCAL_ROOT/sensitive/$agent_id" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort || true
+      else
+        find "$LOCAL_ROOT/sensitive" -mindepth 2 -maxdepth 2 -type d -printf '%P\n' 2>/dev/null | sort || true
+      fi
+      ;;
+    *)
+      die "alcance de listado no soportado: $scope"
+      ;;
+  esac
+}
+
+main() {
+  local command="${1:-}"
+  local subcommand="${2:-}"
+  local scope="${3:-}"
+  local arg4="${4:-}"
+  local arg5="${5:-}"
+  local snapshot_id=""
+  local apply_live="no"
+
+  case "$command" in
+    backup)
+      snapshot_id="$(timestamp_utc)"
+      case "$subcommand" in
+        openclaw)
+          backup_openclaw_sensitive "$snapshot_id"
+          ;;
+        general)
+          backup_nonsensitive_all "$snapshot_id"
+          if [ -n "${CUSTODIO_BACKUP_PASSPHRASE:-}" ]; then
+            backup_sensitive_all "$snapshot_id"
+          else
+            log "sin passphrase: se omitio la capa sensible del backup general"
+          fi
+          ;;
+        agent)
+          [ -n "$scope" ] || die "falta agent_id"
+          backup_nonsensitive_agent "$snapshot_id" "$scope"
+          if [ -n "${CUSTODIO_BACKUP_PASSPHRASE:-}" ]; then
+            backup_agent_sensitive "$snapshot_id" "$scope"
+          else
+            log "sin passphrase: se omitio la capa sensible del backup del agente $scope"
+          fi
+          ;;
+        nonsensitive)
+          case "$scope" in
+            all)
+              backup_nonsensitive_all "$snapshot_id"
+              ;;
+            "")
+              die "falta alcance para backup nonsensitive"
+              ;;
+            *)
+              backup_nonsensitive_agent "$snapshot_id" "$scope"
+              ;;
+          esac
+          ;;
+        sensitive)
+          case "$scope" in
+            openclaw)
+              backup_openclaw_sensitive "$snapshot_id"
+              ;;
+            all)
+              backup_sensitive_all "$snapshot_id"
+              ;;
+            "")
+              die "falta alcance para backup sensitive"
+              ;;
+            *)
+              backup_agent_sensitive "$snapshot_id" "$scope"
+              ;;
+          esac
+          ;;
+        *)
+          usage
+          exit 1
+          ;;
+      esac
+      log "snapshot_id=$snapshot_id"
+      ;;
+    push)
+      case "$subcommand" in
+        github)
+          [ -n "$scope" ] || die "falta snapshot_id para push github"
+          push_snapshot_to_github "$scope"
+          ;;
+        drive)
+          [ -n "$scope" ] || die "falta alcance para push drive"
+          [ -n "$arg4" ] || die "falta snapshot_id para push drive"
+          push_snapshot_to_drive "$scope" "$arg4"
+          ;;
+        *)
+          usage
+          exit 1
+          ;;
+      esac
+      ;;
+    fetch)
+      case "$subcommand" in
+        github)
+          [ -n "$scope" ] || die "falta snapshot_id para fetch github"
+          fetch_snapshot_from_github "$scope"
+          ;;
+        drive)
+          [ -n "$scope" ] || die "falta alcance para fetch drive"
+          [ -n "$arg4" ] || die "falta snapshot_id para fetch drive"
+          fetch_snapshot_from_drive "$scope" "$arg4"
+          ;;
+        *)
+          usage
+          exit 1
+          ;;
+      esac
+      ;;
+    list)
+      [ -n "$subcommand" ] || die "falta alcance para list"
+      list_snapshots "$subcommand" "$scope"
+      ;;
+    drive)
+      drive_help
+      ;;
+    drive-check)
+      drive_check
+      ;;
+    drive-vars)
+      drive_vars
+      ;;
+    status)
+      engine_status
+      ;;
+    restore)
+      case "$subcommand" in
+        openclaw)
+          [ -n "$scope" ] || die "falta snapshot_id para restore openclaw"
+          [ "${arg4:-}" = "--apply-live" ] && apply_live="yes"
+          restore_openclaw_snapshot "$scope" "$apply_live"
+          ;;
+        agent-nonsensitive)
+          [ -n "$scope" ] || die "falta agent_id"
+          [ -n "$arg4" ] || die "falta snapshot_id"
+          [ "${arg5:-}" = "--apply-live" ] && apply_live="yes"
+          restore_agent_nonsensitive "$scope" "$arg4" "$apply_live"
+          ;;
+        agent-full)
+          [ -n "$scope" ] || die "falta agent_id"
+          [ -n "$arg4" ] || die "falta snapshot_id"
+          [ "${arg5:-}" = "--apply-live" ] && apply_live="yes"
+          restore_agent_full "$scope" "$arg4" "$apply_live"
+          ;;
+        *)
+          usage
+          exit 1
+          ;;
+      esac
+      ;;
+    wizard)
+      die "custodio-engine ya no expone wizard interactivo. Usa: custodio wizard"
+      ;;
+    ""|-h|--help|help)
+      usage
+      ;;
+    *)
+      usage
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"

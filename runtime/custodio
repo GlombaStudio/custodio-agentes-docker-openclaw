@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SOURCE_PATH="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+  RESOLVED_PATH="$(readlink -f "$SOURCE_PATH" 2>/dev/null || true)"
+  if [ -n "${RESOLVED_PATH:-}" ]; then
+    SOURCE_PATH="$RESOLVED_PATH"
+  fi
+fi
+ROOT="$(cd "$(dirname "$SOURCE_PATH")" && pwd)"
+CMD="${1:-}"
+
+if [ -f "$ROOT/install-meta.env" ]; then
+  # shellcheck disable=SC1090
+  source "$ROOT/install-meta.env"
+  export OPENCLAW_ROOT="${OPENCLAW_ROOT:-${openclaw_root:-/home/node/.openclaw}}"
+  export EMERGENCY_ROOT="${EMERGENCY_ROOT:-${data_root:-$ROOT/emergency}}"
+fi
+
+case "$CMD" in
+  --help|-h|help)
+    cat <<EOF
+Custodio
+
+Entrada principal:
+- custodio wizard
+
+Accesos rapidos:
+- custodio status
+- custodio drive
+- custodio drive-vars
+- custodio drive-check
+
+Que hace cada backend:
+- GitHub: capa no sensible y evolutiva
+- Drive: capa sensible cifrada
+- Local: snapshots y salvaguardas de trabajo
+
+Si no ves color en el estado o la ayuda:
+- ejecuta CUSTODIO_COLOR=always custodio status
+
+Interfaz tecnica interna:
+- custodio-engine --help
+EOF
+    ;;
+  drive)
+    exec "$ROOT/bin/custodio-engine" drive
+    ;;
+  drive-vars)
+    exec "$ROOT/bin/custodio-engine" drive-vars
+    ;;
+  drive-check)
+    exec "$ROOT/bin/custodio-engine" drive-check
+    ;;
+  status)
+    export CUSTODIO_COLOR="${CUSTODIO_COLOR:-always}"
+    exec "$ROOT/bin/custodio-wizard" status
+    ;;
+  wizard)
+    export CUSTODIO_COLOR="${CUSTODIO_COLOR:-always}"
+    exec "$ROOT/bin/custodio-wizard" wizard
+    ;;
+  "")
+    cat <<EOF
+Custodio
+
+Comandos disponibles:
+- $ROOT/custodio wizard
+- $ROOT/custodio status
+- $ROOT/custodio drive
+- $ROOT/custodio drive-vars
+- $ROOT/custodio drive-check
+
+Nota operativa:
+- La interfaz humana principal es siempre: custodio wizard
+- Los comandos tecnicos internos no sustituyen al wizard
+EOF
+    ;;
+  *)
+    echo "Uso: $ROOT/custodio [status|drive|drive-vars|drive-check|wizard|--help]" >&2
+    exit 1
+    ;;
+esac

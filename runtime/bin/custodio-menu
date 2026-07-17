@@ -1,0 +1,223 @@
+#!/usr/bin/env node
+const fs = require("fs");
+const readline = require("readline");
+
+const COLOR_ENABLED = process.stderr.isTTY && process.env.NO_COLOR !== "1";
+const RESET = COLOR_ENABLED ? "\x1b[0m" : "";
+const DIM = COLOR_ENABLED ? "\x1b[2m" : "";
+const CYAN = COLOR_ENABLED ? "\x1b[36m" : "";
+const GREEN = COLOR_ENABLED ? "\x1b[32m" : "";
+const BRIGHT_GREEN = COLOR_ENABLED ? "\x1b[92m" : "";
+const YELLOW = COLOR_ENABLED ? "\x1b[33m" : "";
+const RED = COLOR_ENABLED ? "\x1b[31m" : "";
+
+function style(text, code) {
+  return `${code}${text}${RESET}`;
+}
+
+function markerFor(index, current, multi, selectedSet) {
+  const selected = selectedSet.has(index);
+  if (multi) {
+    if (index === current && selected) return style("⬤", BRIGHT_GREEN);
+    if (index === current && !selected) return style("●", CYAN);
+    if (selected) return style("◉", GREEN);
+    return "○";
+  }
+  if (index === current) return style("●", CYAN);
+  return "○";
+}
+
+function printHeader(title) {
+  if (title) {
+    process.stderr.write(`${style(title, CYAN)}\n\n`);
+  }
+}
+
+function printFooter(multi) {
+  if (multi) {
+    process.stderr.write(`\n${style("↑/↓ mover", DIM)}  ${style("Enter marcar/desmarcar / seleccionar accion", DIM)}  ${style("Esc cancelar", DIM)}\n`);
+    return;
+  }
+  process.stderr.write(`\n${style("↑/↓ mover", DIM)}  ${style("Enter seleccionar", DIM)}  ${style("Esc volver", DIM)}\n`);
+}
+
+function fallbackPrompt(title, options, multi) {
+  printHeader(title);
+  options.forEach((option, index) => {
+    process.stderr.write(`${index + 1}. ${option}\n`);
+  });
+  process.stderr.write(multi ? "\nEscribe numeros separados por coma (ej. 1,3,5) y Enter: " : "\nElige una opcion: ");
+  const input = fs.readFileSync(0, "utf8").trim();
+  if (multi) {
+    if (!input) {
+      process.exit(1);
+    }
+    if (input === "0") {
+      process.stdout.write("CANCEL");
+      return;
+    }
+    const chosen = input
+      .split(",")
+      .map((v) => Number.parseInt(v.trim(), 10))
+      .filter((v) => Number.isInteger(v) && v >= 1 && v <= options.length);
+    if (chosen.length === 0) {
+      process.exit(1);
+    }
+    process.stdout.write(chosen.join(","));
+    return;
+  }
+  const value = Number.parseInt(input, 10);
+  if (!Number.isInteger(value) || value < 1 || value > options.length) {
+    process.exit(1);
+  }
+  process.stdout.write(String(value));
+}
+
+function interactivePrompt(title, options, initialIndex, multi, initialSelected) {
+  let current = Math.min(Math.max(initialIndex, 0), options.length - 1);
+  const actionIndexes = multi ? new Set(options
+    .map((option, index) => [option, index])
+    .filter(([option]) => option === "Guardar cambios" || option === "Cancelar")
+    .map(([, index]) => index)) : new Set();
+  const saveIndex = multi ? options.findIndex((option) => option === "Guardar cambios") : -1;
+  const cancelIndex = multi ? options.findIndex((option) => option === "Cancelar") : -1;
+  const selectedSet = new Set(
+    (initialSelected || [])
+      .map((value) => Number.parseInt(String(value), 10))
+      .filter((value) => Number.isInteger(value) && value >= 1 && value <= options.length)
+      .map((value) => value - 1),
+  );
+  let linesRendered = 0;
+
+  readline.emitKeypressEvents(process.stdin);
+  if (process.stdin.isTTY) {
+    process.stdin.setRawMode(true);
+  }
+
+  const hideCursor = "\x1b[?25l";
+  const showCursor = "\x1b[?25h";
+
+  function render() {
+    if (linesRendered > 0) {
+      process.stderr.write(`\x1b[${linesRendered}F`);
+    }
+    let buffer = "";
+    if (title) {
+      buffer += `${style(title, CYAN)}\n\n`;
+    }
+    options.forEach((option, index) => {
+      buffer += `${markerFor(index, current, multi, selectedSet)} ${option}\n`;
+    });
+    buffer += "\n";
+    buffer += multi
+      ? `${style("↑/↓ mover", DIM)}  ${style("Enter marcar/desmarcar / seleccionar accion", DIM)}  ${style("Esc cancelar", DIM)}\n`
+      : `${style("↑/↓ mover", DIM)}  ${style("Enter seleccionar", DIM)}  ${style("Esc volver", DIM)}\n`;
+    process.stderr.write(buffer);
+    linesRendered = buffer.split("\n").length - 1;
+  }
+
+  function cleanup() {
+    process.stderr.write(showCursor);
+    if (process.stdin.isTTY) {
+      process.stdin.setRawMode(false);
+    }
+    process.stdin.pause();
+  }
+
+  process.stderr.write(hideCursor);
+  render();
+
+  process.stdin.on("keypress", (_str, key) => {
+    if (!key) {
+      return;
+    }
+    if (key.name === "up" || key.name === "k") {
+      current = current === 0 ? options.length - 1 : current - 1;
+      render();
+      return;
+    }
+    if (key.name === "down" || key.name === "j") {
+      current = current === options.length - 1 ? 0 : current + 1;
+      render();
+      return;
+    }
+    if (multi && (key.name === "return" || key.name === "enter")) {
+      if (current === saveIndex) {
+        cleanup();
+        const values = Array.from(selectedSet)
+          .sort((a, b) => a - b)
+          .filter((value) => !actionIndexes.has(value))
+          .map((value) => String(value + 1));
+        if (values.length === 0) {
+          process.exit(1);
+        }
+        process.stdout.write(values.join(","));
+        process.exit(0);
+      }
+      if (current === cancelIndex) {
+        cleanup();
+        process.exit(1);
+      }
+      if (actionIndexes.has(current)) {
+        render();
+        return;
+      }
+      if (selectedSet.has(current)) {
+        selectedSet.delete(current);
+      } else {
+        selectedSet.add(current);
+      }
+      render();
+      return;
+    }
+    if (multi && key.name === "g") {
+      cleanup();
+      const values = Array.from(selectedSet)
+        .sort((a, b) => a - b)
+        .filter((value) => !actionIndexes.has(value))
+        .map((value) => String(value + 1));
+      if (values.length === 0) {
+        process.exit(1);
+      }
+      process.stdout.write(values.join(","));
+      process.exit(0);
+    }
+    if (key.name === "return" || key.name === "enter") {
+      cleanup();
+      process.stdout.write(String(current + 1));
+      process.exit(0);
+    }
+    if (key.name === "escape" || key.name === "q" || (key.ctrl && key.name === "c")) {
+      cleanup();
+      process.exit(1);
+    }
+  });
+
+  process.stdin.resume();
+}
+
+const args = process.argv.slice(2);
+if (args.length === 0) {
+  process.exit(1);
+}
+
+const title = args.shift() || "";
+const options = args;
+if (options.length === 0) {
+  process.exit(1);
+}
+
+const initialIndex = Number.parseInt(process.env.CUSTODIO_MENU_INITIAL || "0", 10) || 0;
+const multi = process.env.CUSTODIO_MENU_MODE === "multi";
+const initialSelected = (process.env.CUSTODIO_MENU_SELECTED || "")
+  .split(",")
+  .map((value) => value.trim())
+  .filter(Boolean);
+const forceNumeric = process.env.CUSTODIO_MENU_NUMERIC === "1";
+const interactiveCapable = Boolean(process.stdin.isTTY && process.stderr.isTTY);
+
+if (forceNumeric || !interactiveCapable) {
+  fallbackPrompt(title, options, multi);
+} else {
+  interactivePrompt(title, options, initialIndex, multi, initialSelected);
+}
