@@ -373,7 +373,7 @@ Ejemplos de pedidos validos:
 - `hace un backup de custodio`
 - `purga Drive`
 - `mostrame el estado`
-- `restaura el backup de ayer de forjador`
+- `restaura el backup de ayer de bob`
 
 La expectativa operativa correcta es:
 

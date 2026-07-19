@@ -48,12 +48,25 @@ detect_openclaw_root() {
 }
 
 choose_default_bin_dir() {
+  local preferred_dir
   local path_dir
+  preferred_dir="$OPENCLAW_ROOT_EFFECTIVE/tools/bin"
+
+  if mkdir -p "$preferred_dir" 2>/dev/null; then
+    if [ -w "$preferred_dir" ]; then
+      printf '%s\n' "$preferred_dir"
+      return 0
+    fi
+  fi
+
   IFS=':' read -r -a path_entries <<<"${PATH:-}"
   for path_dir in "${path_entries[@]}"; do
     [ -n "$path_dir" ] || continue
     [ -d "$path_dir" ] || continue
     [ -w "$path_dir" ] || continue
+    case "$path_dir" in
+      */codex-path) continue ;;
+    esac
     printf '%s\n' "$path_dir"
     return 0
   done
@@ -62,12 +75,24 @@ choose_default_bin_dir() {
 
 collect_install_bin_dirs() {
   local path_dir
+  local preferred_dir
   local -a path_entries candidate_dirs
+  preferred_dir="$OPENCLAW_ROOT_EFFECTIVE/tools/bin"
+
+  if mkdir -p "$preferred_dir" 2>/dev/null; then
+    if [ -w "$preferred_dir" ]; then
+      candidate_dirs+=("$preferred_dir")
+    fi
+  fi
+
   IFS=':' read -r -a path_entries <<<"${PATH:-}"
   for path_dir in "${path_entries[@]}"; do
     [ -n "$path_dir" ] || continue
     [ -d "$path_dir" ] || continue
     [ -w "$path_dir" ] || continue
+    case "$path_dir" in
+      */codex-path) continue ;;
+    esac
     candidate_dirs+=("$path_dir")
   done
 
@@ -210,11 +235,17 @@ migrate_legacy_state_if_needed() {
 }
 
 ensure_shell_path_registration() {
-  local export_line='export PATH="$HOME/.local/bin:$PATH"'
-  if [ "$BIN_DIR" = "$HOME/.local/bin" ]; then
-    ensure_line_in_file "$HOME/.bashrc" "$export_line"
-    ensure_line_in_file "$HOME/.profile" "$export_line"
-  fi
+  local export_line=""
+  case "$BIN_DIR" in
+    /usr/local/bin|/usr/bin|/bin|/usr/local/games|/usr/games)
+      return 0
+      ;;
+    *)
+      export_line="export PATH=\"$BIN_DIR:\$PATH\""
+      ensure_line_in_file "$HOME/.bashrc" "$export_line"
+      ensure_line_in_file "$HOME/.profile" "$export_line"
+      ;;
+  esac
 }
 
 purge_github_remote_backups() {

@@ -266,7 +266,7 @@ Para Drive, la estrategia base debe seguir siendo `rclone`, no una dependencia d
 ```bash
 custodio-engine backup openclaw
 custodio-engine backup general
-custodio-engine backup agent forjador
+custodio-engine backup agent bob
 custodio-engine backup nonsensitive all
 custodio-engine backup sensitive all
 ```
@@ -366,7 +366,7 @@ custodio-engine list all
 custodio-engine list nonsensitive
 custodio-engine list openclaw
 custodio-engine list sensitive
-custodio-engine list sensitive forjador
+custodio-engine list sensitive bob
 ```
 
 ### Setup de Drive
@@ -430,10 +430,16 @@ Si no se redefinen variables, el instalador usa:
 ```text
 OPENCLAW_ROOT=/home/node/.openclaw
 CUSTODIO_INSTALL_ROOT=/home/node/.openclaw/tools/custodio
-CUSTODIO_BIN_DIR=$HOME/.local/bin
+CUSTODIO_BIN_DIR=/home/node/.openclaw/tools/bin
 ```
 
 Estos valores pueden redefinirse al ejecutar `install.sh` o `upgrade.sh`.
+
+Motivo de este default:
+
+- queda dentro de una ruta persistente de OpenClaw;
+- evita depender de `codex-path`, que puede variar entre sesiones;
+- evita depender de que `~/.local/bin` exista o no en cada shell.
 
 ## Flujo correcto para Drive en Docker sin guardar secretos en archivos
 
@@ -556,4 +562,4 @@ La restauracion total prevista es:
 - Drive no esta conectado todavia.
 - No hay API externa todavia; el backend actual esta pensado para convertirse luego en base de API.
 - La restauracion en vivo reemplaza rutas objetivo, aunque primero guarda una copia previa bajo `emergency/restores/preapply-*`.
-- El backup no sensible se apoya en la estructura de workspaces ya validada con `main`, `forjador` y `custodio`.
+- El backup no sensible se apoya en la estructura de workspaces ya validada con `main`, `bob` y `custodio`.
